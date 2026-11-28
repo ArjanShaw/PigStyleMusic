@@ -14492,10 +14492,7 @@ def update_order_status(order_id):
         if not new_status:
             return jsonify({'status': 'error', 'error': 'Status is required'}), 400
         
-        valid_statuses = ['pending', 'processing', 'ordered', 'received', 'cancelled']
-        if new_status not in valid_statuses:
-            return jsonify({'status': 'error', 'error': f'Invalid status. Must be one of: {valid_statuses}'}), 400
-        
+          
         conn = get_db()
         cursor = conn.cursor()
         
@@ -14838,6 +14835,49 @@ def mark_all_record_orders_read():
     conn.commit()
     conn.close()
     return jsonify({'status': 'success', 'updated': updated})
+
+# ==================== RECORD ORDER STATUS UPDATE / DELETE ====================
+
+@app.route('/api/record-orders/<int:order_id>', methods=['PUT'])
+@login_required
+@role_required(['admin'])
+def update_record_order(order_id):
+    data = request.get_json() or {}
+    new_status = data.get('status')
+
+    if not new_status or not isinstance(new_status, str) or not new_status.strip():
+        return jsonify({'status': 'error', 'error': 'status is required'}), 400
+
+    conn = get_db()
+    cursor = conn.cursor()
+
+    cursor.execute('SELECT id FROM record_orders WHERE id = ?', (order_id,))
+    if not cursor.fetchone():
+        conn.close()
+        return jsonify({'status': 'error', 'error': 'Order not found'}), 404
+
+    cursor.execute(
+        'UPDATE record_orders SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+        (new_status.strip(), order_id)
+    )
+    conn.commit()
+    conn.close()
+
+    return jsonify({'status': 'success', 'id': order_id, 'status': new_status.strip()})
+
+@app.route('/api/record-orders/<int:order_id>', methods=['DELETE'])
+@login_required
+@role_required(['admin'])
+def delete_record_order(order_id):
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM record_orders WHERE id = ?', (order_id,))
+    if cursor.rowcount == 0:
+        conn.close()
+        return jsonify({'status': 'error', 'error': 'Order not found'}), 404
+    conn.commit()
+    conn.close()
+    return jsonify({'status': 'success'})
 
 @app.route('/api/orders/unread-count', methods=['GET'])
 @login_required

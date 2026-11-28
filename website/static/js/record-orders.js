@@ -20,19 +20,33 @@
 
     // ---- Status display helpers ----
     const STATUS_LABELS = {
-        'pending':    'Pending',
-        'processing': 'Processing',
-        'ordered':    'Ordered',
-        'received':   'Received',
-        'cancelled':  'Cancelled'
+        'new':       'New',
+        'confirmed': 'Confirmed',
+        'ordered':   'Ordered',
+        'notified':  'Notified',
+        'canceled':  'Canceled',
+        'closed':    'Closed'
     };
 
-    function statusClass(status) {
-        return status || 'pending';
-    }
+    const STATUS_STYLES = {
+        'new':       { background: '#cce5ff', color: '#004085' },
+        'confirmed': { background: '#d1ecf1', color: '#0c5460' },
+        'ordered':   { background: '#fff3cd', color: '#856404' },
+        'notified':  { background: '#d4edda', color: '#155724' },
+        'canceled':  { background: '#f8d7da', color: '#721c24' },
+        'closed':    { background: '#e2e3e5', color: '#383d41' }
+    };
+
+    const STATUS_OPTIONS = ['new', 'confirmed', 'ordered', 'notified', 'canceled', 'closed'];
 
     function statusText(status) {
-        return STATUS_LABELS[status] || (status ? status.charAt(0).toUpperCase() + status.slice(1) : '—');
+        if (!status) return 'New';
+        return STATUS_LABELS[status] || status.charAt(0).toUpperCase() + status.slice(1);
+    }
+
+    function statusSelectStyle(status) {
+        const s = STATUS_STYLES[status] || STATUS_STYLES['new'];
+        return `padding: 3px 6px; border-radius: 6px; font-size: 11px; font-weight: 600; border: 1px solid #ccc; cursor: pointer; background: ${s.background}; color: ${s.color};`;
     }
 
     // ============ LOAD ============
@@ -50,7 +64,10 @@
             const data = await response.json();
 
             if (data.status === 'success') {
-                orders = data.orders || [];
+                orders = (data.orders || []).map(o => ({
+                    ...o,
+                    status: o.status || 'new'
+                }));
                 await markAllOrdersRead();
                 applyLocalFilters(document.getElementById('ro-search')?.value || '');
                 renderOrders();
@@ -67,7 +84,6 @@
     window.roMarkAllRead = async function() {
         await markAllOrdersRead();
         showToast('✅ All record requests marked as read');
-        // Refresh local state so badges update
         orders = orders.map(o => ({ ...o, notified: true }));
         renderOrders();
     };
@@ -149,10 +165,17 @@
             <tbody>`;
 
         pageData.forEach((order, idx) => {
-            const cls = statusClass(order.status);
-            const label = statusText(order.status);
+            const selStyle = statusSelectStyle(order.status);
+            let optionsHtml = '';
+            STATUS_OPTIONS.forEach(s => {
+                const sel = s === order.status ? 'selected' : '';
+                optionsHtml += `<option value="${s}" ${sel}>${STATUS_LABELS[s]}</option>`;
+            });
+
             const isRead = order.notified === true;
-            const readClass = isRead ? 'read' : 'unread';
+            const readStyle = isRead
+                ? 'padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; display: inline-block; background: #e2e3e5; color: #383d41;'
+                : 'padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; display: inline-block; background: #fff3cd; color: #856404;';
             const readText = isRead ? 'Read' : '🔔 New';
 
             html += `<tr>
@@ -162,10 +185,12 @@
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #333;">${escapeHtml(order.title) || '—'}</td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center; color: #333;">${escapeHtml(order.format) || '<span style="color:#999;">Any</span>'}</td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center;">
-                    <span class="status-badge ${cls}">${label}</span>
+                    <select onchange="roInlineStatusChange(${order.id}, this.value, this)" style="${selStyle}">
+                        ${optionsHtml}
+                    </select>
                 </td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center;">
-                    <span class="status-badge ${readClass}">${readText}</span>
+                    <span style="${readStyle}">${readText}</span>
                 </td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #666; font-size: 12px;">${order.created_at ? new Date(order.created_at).toLocaleDateString() : '—'}</td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center;">
@@ -180,6 +205,44 @@
         list.innerHTML = html;
         updatePagination();
     }
+
+    // ============ INLINE STATUS CHANGE (from table dropdown) ============
+    window.roInlineStatusChange = async function(id, newStatus, selectEl) {
+        const order = orders.find(o => o.id === id);
+        if (!order) return;
+
+        const prevStatus = order.status;
+        if (prevStatus === newStatus) return;
+
+        order.status = newStatus;
+        if (selectEl) selectEl.setAttribute('style', statusSelectStyle(newStatus));
+        if (selectEl) selectEl.disabled = true;
+
+        try {
+            const response = await fetch(`${API_BASE}/api/record-orders/${id}`, {
+                method: 'PUT',
+                credentials: 'include',
+                headers: getHeaders(),
+                body: JSON.stringify({ status: newStatus })
+            });
+            const result = await response.json();
+
+            if (result.status === 'success') {
+                showToast(`✅ Status → ${statusText(newStatus)}`, 'success');
+            } else {
+                order.status = prevStatus;
+                if (selectEl) { selectEl.value = prevStatus; selectEl.setAttribute('style', statusSelectStyle(prevStatus)); }
+                showToast(`❌ ${result.error || 'Failed to update'}`, 'error');
+            }
+        } catch (err) {
+            console.error('Error updating record order status:', err);
+            order.status = prevStatus;
+            if (selectEl) { selectEl.value = prevStatus; selectEl.setAttribute('style', statusSelectStyle(prevStatus)); }
+            showToast(`❌ ${err.message}`, 'error');
+        } finally {
+            if (selectEl) selectEl.disabled = false;
+        }
+    };
 
     // ============ PAGINATION ============
     function updatePagination() {
@@ -239,11 +302,10 @@
     function renderOrderDetails(order) {
         const body = document.getElementById('ro-modal-body');
 
-        const statusOptions = ['pending', 'processing', 'ordered', 'received', 'cancelled'];
         let statusSelect = `<select id="ro-status-select" style="width: 100%; padding: 8px; border: 2px solid #ddd; border-radius: 8px;">`;
-        statusOptions.forEach(s => {
+        STATUS_OPTIONS.forEach(s => {
             const selected = s === order.status ? 'selected' : '';
-            statusSelect += `<option value="${s}" ${selected}>${statusText(s)}</option>`;
+            statusSelect += `<option value="${s}" ${selected}>${STATUS_LABELS[s]}</option>`;
         });
         statusSelect += `</select>`;
 
@@ -277,7 +339,7 @@
         `;
     }
 
-    // ============ UPDATE STATUS ============
+    // ============ UPDATE STATUS (from modal) ============
     window.roUpdateStatus = async function() {
         const id = document.getElementById('ro-view-id').value;
         const status = document.getElementById('ro-status-select')?.value;
