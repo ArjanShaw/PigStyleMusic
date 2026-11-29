@@ -6803,8 +6803,9 @@ def get_created_at_distribution_stats():
 @role_required(['admin'])
 def bulk_mark_paid_orders_sold():
     """
-    Find all Discogs orders with status 'Payment Received',
+    Find all Discogs orders with status 'Payment Received' or 'Shipped',
     extract PIGSTYLE IDs from items, and mark those records as sold (status_id = 4).
+    Does not touch any price columns.
     """
     try:
         TOKEN = os.environ.get('DISCOGS_USER_TOKEN')
@@ -6813,9 +6814,12 @@ def bulk_mark_paid_orders_sold():
 
         handler = DiscogsHandler(TOKEN)
 
-        all_orders = handler.get_all_orders(status='Payment Received')
+        all_orders = []
+        for status in ('Payment Received', 'Shipped'):
+            all_orders.extend(handler.get_all_orders(status=status) or [])
+
         if not all_orders:
-            return jsonify({'status': 'success', 'message': 'No Payment Received orders found',
+            return jsonify({'status': 'success', 'message': 'No matching orders found',
                             'marked': 0, 'skipped': 0, 'not_found': 0, 'details': []})
 
         conn = get_db()
@@ -6840,7 +6844,6 @@ def bulk_mark_paid_orders_sold():
                     continue
 
                 pid = int(match.group(1))
-                sale_price = item.get('price', 0) or 0
 
                 cursor.execute('SELECT id, status_id, artist, title FROM records WHERE id = ?', (pid,))
                 rec = cursor.fetchone()
@@ -6858,18 +6861,16 @@ def bulk_mark_paid_orders_sold():
                 cursor.execute('''
                     UPDATE records
                     SET status_id = 4,
-                        store_price = ?,
                         date_sold = ?
                     WHERE id = ?
-                ''', (sale_price, today, pid))
+                ''', (today, pid))
                 marked += 1
                 details.append({
                     'pigstyle_id': pid,
                     'order_id': order_id,
                     'result': 'marked_sold',
                     'artist': rec['artist'],
-                    'title': rec['title'],
-                    'sale_price': sale_price
+                    'title': rec['title']
                 })
 
         conn.commit()
@@ -6890,6 +6891,7 @@ def bulk_mark_paid_orders_sold():
         app.logger.error(f"Bulk mark sold error: {str(e)}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
+
 
 @app.route('/api/price-estimate-v3', methods=['POST'])
 def price_estimate_v3():
@@ -8724,6 +8726,8 @@ def accounting_get_bank_transactions():
  
 # ==================== DISCOGS ORDERS ENDPOINTS ====================
 
+
+
 @app.route('/api/discogs/orders', methods=['GET'])
 def get_discogs_orders():
     """
@@ -8852,90 +8856,79 @@ def get_discogs_order_detail(order_id):
 @role_required(['admin'])
 def mark_sold_on_discogs():
     """
-    Mark a record as sold on Discogs.
+    Mark a record as sold on Discogs. Works regardless of Discogs order state.
     """
     try:
-        data = request.json
+        data = request.json or {}
         record_id = data.get('record_id')
-        sale_price = data.get('sale_price')
-        
+        sale_price = data.get('sale_price')  # optional
+
         if not record_id:
             return jsonify({'status': 'error', 'error': 'record_id is required'}), 400
-        
-        if sale_price is None:
-            return jsonify({'status': 'error', 'error': 'sale_price is required'}), 400
-        
+
         conn = get_db()
         cursor = conn.cursor()
-        
+
         cursor.execute('SELECT id, artist, title, status_id FROM records WHERE id = ?', (record_id,))
         record = cursor.fetchone()
-        
+
         if not record:
             conn.close()
             return jsonify({'status': 'error', 'error': f'Record #{record_id} not found'}), 404
-        
-        if record['status_id'] == 3 or record['status_id'] == 4:
+
+        # 3 = sold, 4 = sold_on_discogs, 5 = sold online — all terminal
+        if record['status_id'] in (3, 4, 5):
             conn.close()
             return jsonify({
-                'status': 'error', 
-                'error': f'Record #{record_id} is already marked as sold (status_id: {record["status_id"]})'
+                'status': 'error',
+                'error': f'Record #{record_id} is already sold (status_id: {record["status_id"]})'
             }), 400
-        
-        cursor.execute('''
-            UPDATE records 
-            SET status_id = 4, 
-                actual_sale_price = ?, 
-                date_sold = CURRENT_DATE
-            WHERE id = ?
-        ''', (sale_price, record_id))
-        
+
+        if sale_price is not None:
+            cursor.execute('''
+                UPDATE records
+                SET status_id = 4,
+                    actual_sale_price = ?,
+                    date_sold = CURRENT_DATE
+                WHERE id = ?
+            ''', (sale_price, record_id))
+        else:
+            cursor.execute('''
+                UPDATE records
+                SET status_id = 4,
+                    date_sold = CURRENT_DATE
+                WHERE id = ?
+            ''', (record_id,))
+
         conn.commit()
-        
+
         cursor.execute('''
             SELECT id, artist, title, status_id, actual_sale_price, date_sold
-            FROM records 
-            WHERE id = ?
+            FROM records WHERE id = ?
         ''', (record_id,))
-        
-        updated_record = cursor.fetchone()
+        updated = cursor.fetchone()
         conn.close()
-        
-        app.logger.info(f"✅ Record #{record_id} marked as sold on Discogs for ${sale_price}")
-        
+
+        app.logger.info(f"✅ Record #{record_id} marked as sold_on_discogs")
+
         return jsonify({
             'status': 'success',
             'message': f'Record #{record_id} marked as sold on Discogs',
             'record': {
-                'id': updated_record['id'],
-                'artist': updated_record['artist'],
-                'title': updated_record['title'],
-                'status_id': updated_record['status_id'],
-                'actual_sale_price': float(updated_record['actual_sale_price']) if updated_record['actual_sale_price'] else None,
-                'date_sold': updated_record['date_sold']
+                'id': updated['id'],
+                'artist': updated['artist'],
+                'title': updated['title'],
+                'status_id': updated['status_id'],
+                'actual_sale_price': float(updated['actual_sale_price']) if updated['actual_sale_price'] else None,
+                'date_sold': updated['date_sold']
             }
         })
-        
+
     except Exception as e:
         app.logger.error(f"Error marking record as sold on Discogs: {str(e)}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
- # ============================================================
-# MANUAL JOURNAL ENTRIES ENDPOINT
-# ============================================================
-# Returns raw journal_entries_simple rows where source_type = 'manual',
-# joined with account names for both the post_from and post_to sides.
-#
-# Each row represents ONE side of a double entry. A typical manual
-# entry contributes TWO rows to the client: the "from" side (which
-# debits/credits the source account) and the "to" side (which does
-# the mirror). The client is expected to normalize these into the
-# shape used by the transaction aggregator.
-#
-# Amounts are returned in CENTS (as stored in journal_entries_simple)
-# to keep the raw data faithful. The client divides by 100.
-# ============================================================
 
 @app.route('/api/accounting/manual-entries', methods=['GET'])
 @login_required
