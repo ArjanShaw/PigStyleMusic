@@ -1547,77 +1547,138 @@ def test_discogs_token():
             'error': str(e)
         }), 500
 
-
 @app.route('/api/records/scan-update', methods=['POST'])
 def scan_update_record():
-    """
-    Single API call to scan and update a record.
-    Expects: { "barcode": "ABC123", "location_id": 5, "location_index": 42 }
-    Returns: { "status": "success", "record": {...} } or error
-    """
     try:
         data = request.json
-        barcode = data.get('barcode')
+        barcode = (data.get('barcode') or '').strip()
         location_id = data.get('location_id')
         location_index = data.get('location_index')
-        
+
         if not barcode:
             return jsonify({'status': 'error', 'error': 'barcode required'}), 400
         if not location_id:
             return jsonify({'status': 'error', 'error': 'location_id required'}), 400
-        if not location_index:
+        if location_index is None:
             return jsonify({'status': 'error', 'error': 'location_index required'}), 400
-        
+
+        # statuses that are allowed to be reactivated to active
+        SOLD_STATUSES = (3, 4, 5)
+
         conn = get_db()
         cursor = conn.cursor()
-        
-        # Find the active record by barcode
-        cursor.execute('''
-            SELECT id, artist, title, barcode, location_id, last_seen
-            FROM records
-            WHERE (barcode = ? OR id = ?) AND status_id = 2
-        ''', (barcode, barcode))
-        
-        record = cursor.fetchone()
-        
-        if not record:
+        try:
+            cursor.execute("BEGIN IMMEDIATE")
+
+            # --- 1) barcode lookup, NO status filter, indexed ---
+            cursor.execute('''
+                SELECT r.id, r.artist, r.title, r.barcode,
+                       r.location_id, r.last_seen, r.status_id,
+                       l.name AS location_name
+                FROM records r
+                LEFT JOIN locations l ON l.id = r.location_id
+                WHERE r.barcode = ?
+                LIMIT 1
+            ''', (barcode,))
+            record = cursor.fetchone()
+
+            # --- 2) fallback: numeric id lookup ---
+            if not record and barcode.isdigit():
+                cursor.execute('''
+                    SELECT r.id, r.artist, r.title, r.barcode,
+                           r.location_id, r.last_seen, r.status_id,
+                           l.name AS location_name
+                    FROM records r
+                    LEFT JOIN locations l ON l.id = r.location_id
+                    WHERE r.id = ?
+                    LIMIT 1
+                ''', (int(barcode),))
+                record = cursor.fetchone()
+
+            if not record:
+                conn.rollback()
+                return jsonify({
+                    'status': 'error',
+                    'error': 'No record found for this barcode'
+                }), 404
+
+            current_status = record['status_id']
+            reactivated = False
+
+            # --- 3) decide what to do based on current status ---
+            if current_status == 2:
+                # already active: just move it
+                pass
+            elif current_status in SOLD_STATUSES:
+                # sold -> back to active
+                reactivated = True
+            else:
+                conn.rollback()
+                return jsonify({
+                    'status': 'error',
+                    'error': (
+                        f'Record #{record["id"]} is in status {current_status} '
+                        f'and cannot be reactivated by scan'
+                    ),
+                    'record_id': record['id'],
+                    'status_id': current_status,
+                }), 409
+
+            now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+            if reactivated:
+                cursor.execute('''
+                    UPDATE records
+                    SET status_id = 2,
+                        date_sold = NULL,
+                        location_id = ?,
+                        location_index = ?,
+                        last_seen = ?
+                    WHERE id = ?
+                ''', (location_id, location_index, now, record['id']))
+            else:
+                cursor.execute('''
+                    UPDATE records
+                    SET location_id = ?, location_index = ?, last_seen = ?
+                    WHERE id = ?
+                ''', (location_id, location_index, now, record['id']))
+
+            conn.commit()
+
+            # location name for the response
+            if record['location_id'] != location_id:
+                cursor.execute('SELECT name FROM locations WHERE id = ?', (location_id,))
+                loc = cursor.fetchone()
+                location_name = loc['name'] if loc else 'Unknown'
+            else:
+                location_name = record['location_name'] or 'Unknown'
+
+            return jsonify({
+                'status': 'success',
+                'reactivated': reactivated,
+                'previous_status_id': current_status,
+                'record': {
+                    'id': record['id'],
+                    'artist': record['artist'],
+                    'title': record['title'],
+                    'barcode': record['barcode'],
+                    'location_id': location_id,
+                    'location_name': location_name,
+                    'location_index': location_index,
+                    'last_seen': now,
+                    'status_id': 2,
+                }
+            })
+
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
             conn.close()
-            return jsonify({'status': 'error', 'error': 'No active record found for this barcode'}), 404
-        
-        now = datetime.now().isoformat()
-        
-        # Update the record in one shot
-        cursor.execute('''
-            UPDATE records
-            SET location_id = ?, location_index = ?, last_seen = ?
-            WHERE id = ?
-        ''', (location_id, location_index, now, record['id']))
-        
-        conn.commit()
-        
-        # Get location name
-        cursor.execute('SELECT name FROM locations WHERE id = ?', (location_id,))
-        loc = cursor.fetchone()
-        location_name = loc['name'] if loc else 'Unknown'
-        
-        conn.close()
-        
-        return jsonify({
-            'status': 'success',
-            'record': {
-                'id': record['id'],
-                'artist': record['artist'],
-                'title': record['title'],
-                'barcode': record['barcode'],
-                'location_id': location_id,
-                'location_name': location_name,
-                'location_index': location_index,
-                'last_seen': now
-            }
-        })
-        
+
     except Exception as e:
         app.logger.error(f"Scan update error: {str(e)}")
+        app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
 
