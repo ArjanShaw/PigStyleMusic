@@ -53,6 +53,41 @@
     }
 
     // ----------------------------------------------------------------
+    // FIELD NORMALIZERS
+    // Backend returns flat snake_case fields (buyer_username, buyer_name,
+    // total_amount, created_at, order_id). These helpers also tolerate
+    // a nested raw-Discogs shape if anything ever passes it through.
+    // ----------------------------------------------------------------
+
+    function orderBuyer(o) {
+        if (!o) return '—';
+        return (
+            o.buyer_username ||
+            o.buyer_name ||
+            (o.buyer && (o.buyer.username || o.buyer.name)) ||
+            '—'
+        );
+    }
+
+    function orderTotal(o) {
+        if (!o) return '—';
+        if (o.total_amount != null) return formatMoney(o.total_amount);
+        if (o.total && o.total.value != null) return formatMoney(o.total.value);
+        if (typeof o.total === 'number') return formatMoney(o.total);
+        return '—';
+    }
+
+    function orderDate(o) {
+        if (!o) return '—';
+        return formatDate(o.created_at || o.created || o.date);
+    }
+
+    function orderIdOf(o) {
+        if (!o) return '';
+        return o.order_id || o.id || '';
+    }
+
+    // ----------------------------------------------------------------
     // STATUS MESSAGE
     // ----------------------------------------------------------------
 
@@ -153,15 +188,15 @@
             filtered = filtered.filter(o => (o.status || '') === statusFilter);
         }
         if (dateFrom) {
-            filtered = filtered.filter(o => (o.created || '').slice(0, 10) >= dateFrom);
+            filtered = filtered.filter(o => (o.created_at || o.created || '').slice(0, 10) >= dateFrom);
         }
         if (dateTo) {
-            filtered = filtered.filter(o => (o.created || '').slice(0, 10) <= dateTo);
+            filtered = filtered.filter(o => (o.created_at || o.created || '').slice(0, 10) <= dateTo);
         }
         if (search) {
             filtered = filtered.filter(o => {
-                const buyer = (o.buyer?.username || '').toLowerCase();
-                const name = (o.buyer?.name || '').toLowerCase();
+                const buyer = (o.buyer_username || (o.buyer && o.buyer.username) || '').toLowerCase();
+                const name = (o.buyer_name || (o.buyer && o.buyer.name) || '').toLowerCase();
                 return buyer.includes(search) || name.includes(search);
             });
         }
@@ -188,12 +223,12 @@
         `;
 
         for (const o of filtered) {
-            const buyer = o.buyer?.username || o.buyer?.name || '—';
-            const orderId = o.id || o.order_id || '';
+            const buyer = orderBuyer(o);
+            const orderId = orderIdOf(o);
             const status = o.status || '—';
-            const total = o.total?.value != null ? formatMoney(o.total.value) : '—';
+            const total = orderTotal(o);
             const items = (o.items || []).length;
-            const created = formatDate(o.created);
+            const created = orderDate(o);
 
             html += `
                 <tr style="border-bottom:1px solid #f0f0f0;">
@@ -260,8 +295,8 @@
         if (!itemsEl) return;
 
         const items = order.items || [];
-        const buyer = order.buyer?.username || order.buyer?.name || '—';
-        const total = order.total?.value != null ? formatMoney(order.total.value) : '—';
+        const buyer = orderBuyer(order);
+        const total = orderTotal(order);
 
         if (summaryEl) {
             summaryEl.textContent = `${buyer} · ${items.length} item(s) · ${total}`;
@@ -288,7 +323,7 @@
 
         for (const item of items) {
             const release = item.release?.description || item.title || '—';
-            const condition = item.condition || '—';
+            const condition = item.condition || item.media_condition || '—';
             const price = item.price != null ? formatMoney(item.price) : '—';
             const pigId = item.pigstyle_id != null ? item.pigstyle_id : '—';
             const recStatus = item.record_status_id;
@@ -345,9 +380,9 @@
                     if (item.record_status_id !== 2) return;
 
                     discogsMarkSoldItems.push({
-                        buyer: order.buyer?.username || order.buyer?.name || '—',
+                        buyer: orderBuyer(order),
                         release: item.release?.description || item.title || '—',
-                        condition: item.condition || '—',
+                        condition: item.condition || item.media_condition || '—',
                         pigstyle_id: item.pigstyle_id,
                     });
                 });
@@ -491,8 +526,8 @@
         const buyerEl   = document.getElementById('discogs-label-buyer');
         const itemsEl   = document.getElementById('discogs-label-items');
 
-        const orderId = order.id || order.order_id || discogsCurrentOrderId || '—';
-        const buyer = order.buyer?.username || order.buyer?.name || '—';
+        const orderId = orderIdOf(order) || discogsCurrentOrderId || '—';
+        const buyer = orderBuyer(order);
         const items = (order.items || []).length;
 
         if (orderIdEl) orderIdEl.textContent = orderId;
