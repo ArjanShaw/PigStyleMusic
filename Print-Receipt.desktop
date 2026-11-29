@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Name=Print Receipt
+Comment=Print the latest downloaded receipt
+Exec=/home/arjan/Documents/PigStyleMusic/print-latest-receipt.sh
+Icon=printer
+Terminal=false
+Type=Application
+Categories=Utility;
