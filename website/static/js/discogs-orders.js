@@ -328,13 +328,83 @@
     };
 
     // ----------------------------------------------------------------
-    // BULK MARK PAID ORDERS SOLD
+    // BULK MARK PAID ORDERS SOLD — scrollable confirmation modal
     // ----------------------------------------------------------------
 
-    window.discogsBulkMarkPaidOrdersSold = async function() {
-        if (!confirm('Mark all records in Payment Received orders as sold on Discogs?')) return;
+    let discogsMarkSoldItems = [];
+
+    window.discogsBulkMarkPaidOrdersSold = function() {
+        discogsMarkSoldItems = [];
+        discogsOrders.forEach(order => {
+            if ((order.status || '') === 'Payment Received') {
+                (order.items || []).forEach(item => {
+                    // Only include records that are still Active (status_id 2).
+                    // The backend skips anything already sold (3/4) and reports
+                    // anything missing as not_found, so filtering here keeps the
+                    // preview honest about what will actually be marked.
+                    if (item.record_status_id !== 2) return;
+
+                    discogsMarkSoldItems.push({
+                        buyer: order.buyer?.username || order.buyer?.name || '—',
+                        release: item.release?.description || item.title || '—',
+                        condition: item.condition || '—',
+                        pigstyle_id: item.pigstyle_id,
+                    });
+                });
+            }
+        });
+
+        const modal = document.getElementById('discogs-marksold-modal');
+        const summaryEl = document.getElementById('discogs-marksold-summary');
+        const listEl = document.getElementById('discogs-marksold-list');
+
+        if (!modal || !summaryEl || !listEl) {
+            alert(`Found ${discogsMarkSoldItems.length} item(s) to mark as sold.`);
+            return;
+        }
+
+        if (discogsMarkSoldItems.length === 0) {
+            showDiscogsOrdersStatus(
+                '⚠️ No Active records found in Payment Received orders — everything is already sold or missing.',
+                'warning'
+            );
+            return;
+        }
+
+        summaryEl.innerHTML = `<strong>${discogsMarkSoldItems.length}</strong> item(s) will be marked as <strong>Sold</strong> on Discogs.`;
+
+        let html = '';
+        discogsMarkSoldItems.forEach(it => {
+            html += `
+                <div style="padding:6px 4px; border-bottom:1px solid #f0f0f0;">
+                    <div style="font-weight:600; color:#333;">${escapeHtml(it.release)}</div>
+                    <div style="color:#666; font-size:12px;">
+                        ${escapeHtml(it.buyer)} · ${escapeHtml(it.condition)} · PigStyle ID: ${escapeHtml(String(it.pigstyle_id ?? '—'))}
+                    </div>
+                </div>
+            `;
+        });
+        listEl.innerHTML = html;
+
+        modal.style.display = 'flex';
+    };
+
+    window.discogsCloseMarkSoldModal = function() {
+        const modal = document.getElementById('discogs-marksold-modal');
+        if (modal) modal.style.display = 'none';
+    };
+
+    window.discogsConfirmMarkSold = async function() {
+        const confirmBtn = document.getElementById('discogs-marksold-confirm');
+        if (confirmBtn) {
+            confirmBtn.disabled = true;
+            confirmBtn.textContent = '⏳ Marking...';
+        }
 
         showDiscogsOrdersStatus('⏳ Marking paid orders as sold...', 'info');
+
+        let httpStatus = null;
+        let rawBody = null;
 
         try {
             const resp = await fetch(`${API_BASE}/api/discogs/bulk-mark-paid-orders-sold`, {
@@ -342,18 +412,64 @@
                 credentials: 'include',
                 headers: getHeaders()
             });
-            const data = await resp.json();
+            httpStatus = resp.status;
 
-            if (!resp.ok || data.status !== 'success') {
-                throw new Error(data.error || `HTTP ${resp.status}`);
+            // Read raw text first — never lose the server's actual response
+            rawBody = await resp.text();
+
+            if (!resp.ok) {
+                throw new Error(`HTTP ${httpStatus} — body: ${rawBody || '<empty>'}`);
             }
 
-            const msg = `✅ Marked ${data.marked || 0} record(s) as sold. Skipped ${data.skipped || 0}, not found ${data.not_found || 0}.`;
+            let data;
+            try {
+                data = JSON.parse(rawBody);
+            } catch (parseErr) {
+                throw new Error(`Non-JSON response (HTTP ${httpStatus}) — body: ${rawBody || '<empty>'}`);
+            }
+
+            if (data.status !== 'success') {
+                throw new Error(
+                    `API returned status="${data.status}" — body: ${rawBody}`
+                );
+            }
+
+            // No || 0 fallbacks — if these are missing or non-numeric, fail loudly
+            if (typeof data.marked !== 'number') {
+                throw new Error(`API response missing numeric "marked" field — body: ${rawBody}`);
+            }
+
+            if (data.marked === 0) {
+                throw new Error(`API returned success but marked=0 — body: ${rawBody}`);
+            }
+
+            const skipped = data.skipped !== undefined ? data.skipped : null;
+            const notFound = data.not_found !== undefined ? data.not_found : null;
+
+            let msg = `✅ Marked ${data.marked} record(s) as sold.`;
+            if (skipped !== null) msg += ` Skipped ${skipped}.`;
+            if (notFound !== null) msg += ` Not found ${notFound}.`;
             showDiscogsOrdersStatus(msg, 'success');
+
+            window.discogsCloseMarkSoldModal();
             window.discogsLoadOrders();
         } catch (err) {
-            console.error('Bulk mark sold failed:', err);
-            showDiscogsOrdersStatus(`❌ ${escapeHtml(err.message)}`, 'error');
+            console.error('❌ Bulk mark sold FAILED:', err);
+            console.error('   HTTP status:', httpStatus);
+            console.error('   Raw body:', rawBody);
+
+            showDiscogsOrdersStatus(
+                `❌ ${escapeHtml(err.message)}<br><small style="opacity:0.8;">See browser console for full details.</small>`,
+                'error'
+            );
+
+            // Re-throw so it appears as an unhandled exception in devtools
+            setTimeout(() => { throw err; }, 0);
+
+            if (confirmBtn) {
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = 'Confirm & Mark Sold';
+            }
         }
     };
 
@@ -444,22 +560,32 @@
             }
 
             // Shipping modal backdrop
-            const modal = document.getElementById('discogs-shipping-modal');
-            if (modal && e.target === modal) {
+            const shipModal = document.getElementById('discogs-shipping-modal');
+            if (shipModal && e.target === shipModal) {
                 window.discogsCloseShippingModal();
+            }
+
+            // Mark Sold modal backdrop
+            const markModal = document.getElementById('discogs-marksold-modal');
+            if (markModal && e.target === markModal) {
+                window.discogsCloseMarkSoldModal();
             }
         });
 
-        // Enter key in search box applies filters; Escape closes modal
+        // Enter key in search box applies filters; Escape closes modals
         document.addEventListener('keydown', function(e) {
             if (e.key === 'Enter' && e.target && e.target.id === 'discogs-orders-search') {
                 e.preventDefault();
                 window.discogsOrdersApplyFilters();
             }
             if (e.key === 'Escape') {
-                const modal = document.getElementById('discogs-shipping-modal');
-                if (modal && modal.style.display === 'flex') {
+                const shipModal = document.getElementById('discogs-shipping-modal');
+                if (shipModal && shipModal.style.display === 'flex') {
                     window.discogsCloseShippingModal();
+                }
+                const markModal = document.getElementById('discogs-marksold-modal');
+                if (markModal && markModal.style.display === 'flex') {
+                    window.discogsCloseMarkSoldModal();
                 }
             }
         });
