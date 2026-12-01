@@ -2912,7 +2912,6 @@ def create_record():
         conn.close()
         return jsonify({'status': 'error', 'error': f"Database error: {str(e)}"}), 500
 
-
 @app.route('/records', methods=['GET'])
 def get_records():
     """Get records with filtering, pagination, and a generic search.
@@ -2920,13 +2919,34 @@ def get_records():
     Search behavior:
       - Pure-digit query (e.g. "696") -> exact match on id OR barcode.
       - Non-numeric query -> LIKE across barcode/artist/title/catalog_number.
+
+    Performance:
+      - The recursive genre CTE is only built when genre_ids is supplied.
+      - visible_only uses a correlated subquery that benefits from
+        idx_records_location_status_seen.
     """
     try:
         conn = get_db()
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
-        base_query = """
+        # --- Decide whether we actually need the recursive genre CTE ---
+        genre_ids_param = request.args.get('genre_ids')
+        genre_id_list = []
+        if genre_ids_param:
+            genre_id_list = [int(x.strip()) for x in genre_ids_param.split(',') if x.strip()]
+        needs_genre_cte = bool(genre_id_list)
+
+        cte_sql = f"WITH RECURSIVE {effective_genre_cte()}" if needs_genre_cte else ""
+        lg_join = (
+            "LEFT JOIN location_genres lg ON lg.location_id = r.location_id"
+            if needs_genre_cte else ""
+        )
+        effective_genre_select = (
+            "lg.effective_genre_id" if needs_genre_cte else "NULL"
+        )
+
+        base_query = f"""
             SELECT
                 r.*,
                 f.name AS format_name,
@@ -2934,7 +2954,7 @@ def get_records():
                 l.name  AS location_name,
                 lp.name AS location_parent_name,
                 l.genre_id AS location_genre_id,
-                lg.effective_genre_id AS location_effective_genre_id,
+                {effective_genre_select} AS location_effective_genre_id,
                 cd.condition_name AS disc_condition_name,
                 cd.abbreviation AS disc_abbr,
                 cd.quality_index AS disc_quality,
@@ -2954,7 +2974,7 @@ def get_records():
             LEFT JOIN d_status s ON r.status_id = s.id
             LEFT JOIN locations l  ON r.location_id = l.id
             LEFT JOIN locations lp ON l.parent_id = lp.id
-            LEFT JOIN location_genres lg ON lg.location_id = r.location_id
+            {lg_join}
             LEFT JOIN d_condition cd ON r.condition_disc_id = cd.id
             LEFT JOIN d_condition cs ON r.condition_sleeve_id = cs.id
             LEFT JOIN users u ON r.consignor_id = u.id
@@ -2964,6 +2984,7 @@ def get_records():
         where_clauses = []
         params = []
 
+        # --- Status filter (default: active only) ---
         status_ids = request.args.get('status_ids')
         if status_ids:
             ids = [int(x.strip()) for x in status_ids.split(',') if x.strip()]
@@ -2975,6 +2996,7 @@ def get_records():
             where_clauses.append("r.status_id = ?")
             params.append(2)
 
+        # --- Simple field filters ---
         artist = request.args.get('artist')
         if artist:
             where_clauses.append("r.artist LIKE ?")
@@ -3017,6 +3039,7 @@ def get_records():
                 )
                 params.extend([search_like, search_like, search_like, search_like])
 
+        # --- Location filter ---
         location_ids = request.args.get('location_ids')
         if location_ids:
             ids = [int(x.strip()) for x in location_ids.split(',') if x.strip()]
@@ -3027,6 +3050,7 @@ def get_records():
             else:
                 where_clauses.append("1=0")
 
+        # --- Format filter ---
         format_ids = request.args.get('format_ids')
         if format_ids:
             ids = [int(x.strip()) for x in format_ids.split(',') if x.strip()]
@@ -3035,14 +3059,13 @@ def get_records():
                 where_clauses.append(f"r.format_id IN ({placeholders})")
                 params.extend(ids)
 
-        genre_ids_param = request.args.get('genre_ids')
-        if genre_ids_param:
-            ids = [int(x.strip()) for x in genre_ids_param.split(',') if x.strip()]
-            if ids:
-                placeholders = ','.join(['?'] * len(ids))
-                where_clauses.append(f"lg.effective_genre_id IN ({placeholders})")
-                params.extend(ids)
+        # --- Genre filter (only added when CTE is present) ---
+        if needs_genre_cte:
+            placeholders = ','.join(['?'] * len(genre_id_list))
+            where_clauses.append(f"lg.effective_genre_id IN ({placeholders})")
+            params.extend(genre_id_list)
 
+        # --- Price filter ---
         max_price = request.args.get('max_price')
         if max_price:
             try:
@@ -3053,6 +3076,7 @@ def get_records():
             except ValueError:
                 pass
 
+        # --- Raw discogs genre filter ---
         genres = request.args.get('genres')
         if genres:
             genre_list = [x.strip() for x in genres.split(',') if x.strip()]
@@ -3067,6 +3091,7 @@ def get_records():
         if require_image:
             where_clauses.append("r.image_url IS NOT NULL AND r.image_url != ''")
 
+        # --- Date filters ---
         created_after = request.args.get('created_after')
         if created_after:
             where_clauses.append("date(r.created_at) >= date(?)")
@@ -3082,6 +3107,7 @@ def get_records():
             where_clauses.append("date(r.last_seen) <= date(?)")
             params.append(last_seen_before)
 
+        # --- Batch filter ---
         batch_id = request.args.get('batch_id')
         if batch_id is not None:
             batch_id_int = int(batch_id)
@@ -3091,6 +3117,7 @@ def get_records():
                 where_clauses.append("r.batch_id = ?")
                 params.append(batch_id_int)
 
+        # --- Consignor filter ---
         consignor_id = request.args.get('consignor_id')
         if consignor_id:
             try:
@@ -3099,6 +3126,7 @@ def get_records():
             except ValueError:
                 pass
 
+        # --- Per-bin visibility rule ---
         visible_only = request.args.get('visible_only', 'false').lower() == 'true'
         if visible_only:
             where_clauses.append("""
@@ -3119,20 +3147,25 @@ def get_records():
 
         where_sql = (" AND " + " AND ".join(where_clauses)) if where_clauses else ""
 
+        # --- Count query (uses CTE only when genre filter is present) ---
         count_query = f"""
-            WITH RECURSIVE {effective_genre_cte()}
+            {cte_sql}
             SELECT COUNT(*) AS total
             FROM records r
             LEFT JOIN locations l  ON r.location_id = l.id
             LEFT JOIN locations lp ON l.parent_id = lp.id
-            LEFT JOIN location_genres lg ON lg.location_id = r.location_id
+            {lg_join}
             WHERE 1=1 {where_sql}
         """
         cursor.execute(count_query, params)
         total = cursor.fetchone()['total']
 
+        # --- Ordering ---
         order_by = request.args.get('order_by', 'created_at')
-        allowed_order_columns = ['id', 'created_at', 'last_seen', 'artist', 'title', 'store_price', 'status_id', 'format_id']
+        allowed_order_columns = [
+            'id', 'created_at', 'last_seen', 'artist', 'title',
+            'store_price', 'status_id', 'format_id',
+        ]
         if order_by not in allowed_order_columns:
             order_by = 'created_at'
         order_dir = request.args.get('order_dir', 'DESC').upper()
@@ -3140,6 +3173,7 @@ def get_records():
             order_dir = 'DESC'
         order_sql = f" ORDER BY r.{order_by} {order_dir}"
 
+        # --- Pagination ---
         limit = request.args.get('limit')
         offset = request.args.get('offset')
         pagination_sql = ""
@@ -3151,7 +3185,7 @@ def get_records():
             params.append(int(offset))
 
         final_query = f"""
-            WITH RECURSIVE {effective_genre_cte()}
+            {cte_sql}
             {base_query} {where_sql} {order_sql} {pagination_sql}
         """
         cursor.execute(final_query, params)
@@ -3179,6 +3213,7 @@ def get_records():
         app.logger.error(f"Error in get_records: {e}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
+
 
 @app.route('/api/returns/process', methods=['POST'])
 @login_required
