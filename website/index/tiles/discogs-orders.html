@@ -1,22 +1,16 @@
 <!-- ================================================================ -->
 <!-- FILE: /tiles/discogs.html                                        -->
-<!-- Discogs Orders tile                                              -->
+<!-- Discogs Orders tile — self-initializing; orders load on mount.   -->
 <!-- ================================================================ -->
 
 <div style="display: flex; flex-direction: column; height: 100%; width: 100%; background: white; border-radius: 16px; overflow: hidden;">
 
     <div id="discogs-panel-orders" style="flex: 1; overflow: hidden; display: flex; flex-direction: column;">
         <div style="display: flex; flex-direction: column; align-items: center; justify-content: flex-start; height: 100%; background: white; border-radius: 16px; padding: 20px; gap: 10px; overflow: hidden; width: 100%;">
-            <h2 style="color: #333; margin: 0 0 5px 0;">📦 Discogs Orders</h2>
-
-            <!-- Load Orders row -->
-            <div style="width: 100%; display: flex; gap: 12px; align-items: center; background: #fff8e1; padding: 10px 15px; border-radius: 8px; border: 1px solid #ffe082;">
-                <button id="discogs-load-orders-btn"
-                        style="padding: 8px 24px; background: linear-gradient(135deg, #ff9800 0%, #f57c00 100%); color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; font-weight: 700; box-shadow: 0 2px 6px rgba(245,124,0,0.3);">
-                    📥 Load Orders
-                </button>
+            <div style="display: flex; align-items: baseline; gap: 12px; margin: 0 0 5px 0;">
+                <h2 style="color: #333; margin: 0;">📦 Discogs Orders</h2>
                 <span id="discogs-load-orders-info" style="font-size: 13px; color: #666;">
-                    Click to fetch orders from Discogs.
+                    Loading orders…
                 </span>
             </div>
 
@@ -44,7 +38,7 @@
             <!-- Orders Table Container -->
             <div id="discogs-orders-container" style="width: 100%; flex: 2; overflow-y: auto; border: 1px solid #eee; border-radius: 8px; padding: 5px; transition: all 0.3s ease;">
                 <div id="discogs-orders-table" style="width: 100%;">
-                    <div style="text-align: center; padding: 20px; color: #999;">Click <strong>📥 Load Orders</strong> above to fetch orders.</div>
+                    <div style="text-align: center; padding: 20px; color: #999;">Loading orders…</div>
                 </div>
             </div>
 

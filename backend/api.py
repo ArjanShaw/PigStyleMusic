@@ -8759,59 +8759,111 @@ def accounting_get_bank_transactions():
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
  
-# ==================== DISCOGS ORDERS ENDPOINTS ====================
-
-
+# ==================== DISCOGS ORDER ENDPOINTS ====================
 
 @app.route('/api/discogs/orders', methods=['GET'])
 def get_discogs_orders():
     """
     Get orders from Discogs API.
+
+    Self-contained: no external helpers. Parses PigStyle IDs from
+    condition_comments AND comments (plus fallbacks), and looks up
+    record_status_id inline for each item.
+
+    The PigStyle ID is currently written into condition_comments by
+    create_discogs_listing_single. It is intended to move to the listing
+    comments field. We parse both, so this works either way.
     """
     try:
+        import re
+        import html as _html
+
         TOKEN = os.environ.get('DISCOGS_USER_TOKEN')
         if not TOKEN:
             return jsonify({
                 'status': 'error',
                 'error': 'Discogs token not configured'
             }), 500
-        
+
         status = request.args.get('status')
         page = request.args.get('page', 1, type=int)
         per_page = request.args.get('per_page', 50, type=int)
         fetch_all = request.args.get('all', 'false').lower() == 'true'
-        
+
         handler = DiscogsHandler(TOKEN)
-        
+
         if fetch_all:
             orders = handler.get_all_orders(status=status)
-            
-            return jsonify({
-                'status': 'success',
-                'orders': orders,
-                'total': len(orders),
-                'pagination': {
-                    'page': 1,
-                    'per_page': len(orders),
-                    'pages': 1,
-                    'items': len(orders)
-                }
-            })
+            pagination = {
+                'page': 1,
+                'per_page': len(orders),
+                'pages': 1,
+                'items': len(orders)
+            }
         else:
             result = handler.get_orders(status=status, page=page, per_page=per_page)
-            
             if not result['success']:
                 return jsonify({
                     'status': 'error',
                     'error': result.get('error', 'Failed to fetch orders')
                 }), 500
-            
-            return jsonify({
-                'status': 'success',
-                'orders': result['orders'],
-                'pagination': result['pagination']
-            })
-            
+            orders = result['orders']
+            pagination = result['pagination']
+
+        # --- Inline enrichment: parse PigStyle ID + look up status ---
+        pigstyle_re = re.compile(r'\[\s*PIGSTYLE\s+ID\s*:\s*(\d+)\s*\]', re.IGNORECASE)
+
+        conn = get_db()
+        cursor = conn.cursor()
+        try:
+            for order in orders:
+                for item in (order.get('items') or []):
+                    # Gather every candidate string that might hold the tag.
+                    candidates = []
+                    for key in ('condition_comments', 'comments', 'notes', 'private_comments'):
+                        v = item.get(key)
+                        if v:
+                            candidates.append(v if isinstance(v, str) else str(v))
+                    listing = item.get('listing') or {}
+                    for key in ('comments', 'notes', 'listing_comments'):
+                        v = listing.get(key)
+                        if v:
+                            candidates.append(v if isinstance(v, str) else str(v))
+                    for key in ('description', 'release_description'):
+                        v = item.get(key)
+                        if v:
+                            candidates.append(v if isinstance(v, str) else str(v))
+                    release = item.get('release') or {}
+                    v = release.get('description')
+                    if v:
+                        candidates.append(v if isinstance(v, str) else str(v))
+
+                    pid = None
+                    for s in candidates:
+                        m = pigstyle_re.search(_html.unescape(s))
+                        if m:
+                            pid = int(m.group(1))
+                            break
+
+                    item['pigstyle_id'] = pid
+                    item['record_status_id'] = None
+                    if pid is not None:
+                        cursor.execute(
+                            'SELECT status_id FROM records WHERE id = ?', (pid,)
+                        )
+                        row = cursor.fetchone()
+                        if row:
+                            item['record_status_id'] = row['status_id']
+        finally:
+            conn.close()
+
+        return jsonify({
+            'status': 'success',
+            'orders': orders,
+            'total': len(orders),
+            'pagination': pagination
+        })
+
     except Exception as e:
         app.logger.error(f"Error fetching Discogs orders: {str(e)}")
         app.logger.error(traceback.format_exc())
@@ -8827,56 +8879,90 @@ def get_discogs_orders():
 def get_discogs_order_detail(order_id):
     """
     Get detailed information for a specific Discogs order.
-    Adds record_status_id for each item (if the PigStyle ID is found).
+
+    Self-contained: no external helpers. Parses PigStyle IDs from
+    condition_comments AND comments (plus fallbacks), and looks up
+    record_status_id inline for each item.
+
+    For each item, attaches:
+      - pigstyle_id       : integer PigStyle ID parsed from condition_comments
+                            or comments, or None
+      - record_status_id  : current records.status_id, or None
     """
     try:
+        import re
+        import html as _html
+
         TOKEN = os.environ.get('DISCOGS_USER_TOKEN')
         if not TOKEN:
             return jsonify({
                 'status': 'error',
                 'error': 'Discogs token not configured'
             }), 500
-        
+
         handler = DiscogsHandler(TOKEN)
         result = handler.get_order_details(order_id)
-        
+
         if not result['success']:
             return jsonify({
                 'status': 'error',
                 'error': result.get('error', 'Failed to fetch order')
             }), 500
-        
+
         order = result['order']
-        items = order.get('items', [])
-        
+        items = order.get('items') or []
+
+        # --- Inline enrichment: parse PigStyle ID + look up status ---
+        pigstyle_re = re.compile(r'\[\s*PIGSTYLE\s+ID\s*:\s*(\d+)\s*\]', re.IGNORECASE)
+
         conn = get_db()
         cursor = conn.cursor()
-        
-        for item in items:
-            condition_comments = item.get('condition_comments', '')
-            pigstyle_id = None
-            if condition_comments:
-                match = re.search(r'\[PIGSTYLE ID:\s*(\d+)\]', condition_comments, re.IGNORECASE)
-                if match:
-                    pigstyle_id = int(match.group(1))
-            
-            if pigstyle_id:
-                cursor.execute('SELECT status_id FROM records WHERE id = ?', (pigstyle_id,))
-                row = cursor.fetchone()
-                if row:
-                    item['record_status_id'] = row['status_id']
-                else:
-                    item['record_status_id'] = None
-            else:
+        try:
+            for item in items:
+                # Gather every candidate string that might hold the tag.
+                candidates = []
+                for key in ('condition_comments', 'comments', 'notes', 'private_comments'):
+                    v = item.get(key)
+                    if v:
+                        candidates.append(v if isinstance(v, str) else str(v))
+                listing = item.get('listing') or {}
+                for key in ('comments', 'notes', 'listing_comments'):
+                    v = listing.get(key)
+                    if v:
+                        candidates.append(v if isinstance(v, str) else str(v))
+                for key in ('description', 'release_description'):
+                    v = item.get(key)
+                    if v:
+                        candidates.append(v if isinstance(v, str) else str(v))
+                release = item.get('release') or {}
+                v = release.get('description')
+                if v:
+                    candidates.append(v if isinstance(v, str) else str(v))
+
+                pid = None
+                for s in candidates:
+                    m = pigstyle_re.search(_html.unescape(s))
+                    if m:
+                        pid = int(m.group(1))
+                        break
+
+                item['pigstyle_id'] = pid
                 item['record_status_id'] = None
-        
-        conn.close()
-        
+                if pid is not None:
+                    cursor.execute(
+                        'SELECT status_id FROM records WHERE id = ?', (pid,)
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        item['record_status_id'] = row['status_id']
+        finally:
+            conn.close()
+
         return jsonify({
             'status': 'success',
             'order': order
         })
-        
+
     except Exception as e:
         app.logger.error(f"Error fetching Discogs order detail: {str(e)}")
         app.logger.error(traceback.format_exc())
@@ -8884,6 +8970,7 @@ def get_discogs_order_detail(order_id):
             'status': 'error',
             'error': str(e)
         }), 500
+
 
 
 @app.route('/api/records/mark-sold-on-discogs', methods=['POST'])
