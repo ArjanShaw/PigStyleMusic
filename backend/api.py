@@ -2656,14 +2656,14 @@ def get_artists():
     conn.close()
     return jsonify({'status': 'success', 'artists': [dict(artist) for artist in artists]})
 
-
 @app.route('/records', methods=['POST'])
 def create_record():
     data = request.get_json()
     if not data:
         return jsonify({'status': 'error', 'error': 'No data provided'}), 400
 
-    required_fields = ['artist', 'title', 'store_price', 'batch_id']
+    # ✅ price is optional — removed from required_fields
+    required_fields = ['artist', 'title', 'batch_id']
     for field in required_fields:
         if field not in data or data[field] is None:
             return jsonify({'status': 'error', 'error': f'{field} is required'}), 400
@@ -2679,6 +2679,10 @@ def create_record():
         consignor_id = data.get('consignor_id')
         commission_rate = data.get('commission_rate')
         status_id = data.get('status_id', 1)
+
+        # ✅ price is optional — null/empty stays null, otherwise coerce to float
+        raw_price = data.get('store_price')
+        store_price = None if raw_price in (None, '') else float(raw_price)
 
         condition_sleeve_id = data.get('condition_sleeve_id')
         condition_disc_id = data.get('condition_disc_id')
@@ -2725,7 +2729,7 @@ def create_record():
             data.get('catalog_number', ''),
             condition_sleeve_id,
             condition_disc_id,
-            float(data.get('store_price', 0.0)),
+            store_price,                      # ✅ was: float(data.get('store_price', 0.0))
             consignor_id,
             float(commission_rate) if commission_rate else None,
             int(status_id),
@@ -4631,23 +4635,22 @@ def upload_bill_of_sale():
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
-
 @app.route('/records/<int:record_id>', methods=['PUT'])
 def update_record(record_id):
     data = request.get_json()
     if not data:
         return jsonify({'status': 'error', 'error': 'No data provided'}), 400
-    
+
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute('SELECT id FROM records WHERE id = ?', (record_id,))
     if not cursor.fetchone():
         conn.close()
         return jsonify({'status': 'error', 'error': 'Record not found'}), 404
-    
+
     update_fields = []
     update_values = []
-    
+
     allowed_fields = [
         'artist', 'title', 'barcode', 'image_url', 'catalog_number',
         'condition_sleeve_id', 'condition_disc_id', 'store_price',
@@ -4655,22 +4658,46 @@ def update_record(record_id):
         'discogs_genre_raw', 'date_sold', 'last_seen',
         'format_id', 'location_id', 'location_index', 'missing'
     ]
-    
-    for key, value in data.items():
-        if key in allowed_fields:
-            update_fields.append(f"{key} = ?")
-            update_values.append(value)
-    
+
+    # ✅ presence check on allowed_fields so {"store_price": null} clears the price
+    for key in allowed_fields:
+        if key not in data:
+            continue
+
+        value = data[key]
+
+        # ✅ type coercion that preserves null/empty as NULL
+        if key in ('store_price', 'commission_rate'):
+            value = None if value in (None, '') else float(value)
+        elif key in (
+            'condition_sleeve_id', 'condition_disc_id',
+            'consignor_id', 'status_id', 'format_id',
+            'location_id', 'location_index'
+        ):
+            value = None if value in (None, '', 'none') else int(value)
+        elif key == 'missing':
+            value = None if value in (None, '') else int(bool(value))
+        # text fields (artist, title, barcode, image_url, catalog_number,
+        # notes, discogs_genre_raw, date_sold, last_seen) pass through as-is
+
+        update_fields.append(f"{key} = ?")
+        update_values.append(value)
+
     if not update_fields:
         conn.close()
         return jsonify({'status': 'error', 'error': 'No fields to update'}), 400
-    
+
     update_values.append(record_id)
-    cursor.execute(f"UPDATE records SET {', '.join(update_fields)} WHERE id = ?", update_values)
-    conn.commit()
+    try:
+        cursor.execute(f"UPDATE records SET {', '.join(update_fields)} WHERE id = ?", update_values)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        conn.close()
+        return jsonify({'status': 'error', 'error': f"Database error: {str(e)}"}), 500
+
     conn.close()
     return jsonify({'status': 'success', 'message': 'Record updated'})
-
 
 @app.route('/records/<int:record_id>', methods=['DELETE'])
 def delete_record(record_id):

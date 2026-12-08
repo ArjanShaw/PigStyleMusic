@@ -161,6 +161,7 @@
         }
 
         const rows = recentRecords.map(rec => {
+            // ✅ null/undefined price renders as blank, not "0.00"
             const price = (rec.store_price !== null && rec.store_price !== undefined)
                 ? Number(rec.store_price).toFixed(2)
                 : '';
@@ -192,6 +193,7 @@
                     <td style="padding: 4px 6px;">
                         <input type="number" step="0.01" class="recent-price" data-id="${rec.id}"
                             value="${price}"
+                            placeholder="no price"
                             style="width: 80px; padding: 3px 6px; border: 1px solid #ddd; border-radius: 4px; font-size: 11px;">
                     </td>
                     <td style="padding: 4px 6px;">
@@ -248,6 +250,7 @@
         container.querySelectorAll('.recent-price').forEach(el => {
             el.addEventListener('change', () => {
                 const v = el.value;
+                // ✅ empty string → null (clears the price)
                 updateRecentField(el.dataset.id, 'store_price', v === '' ? null : parseFloat(v));
             });
         });
@@ -260,11 +263,12 @@
         const idNum = parseInt(recordId, 10);
         const body = {};
         if (field === 'store_price') {
-            if (value === null || isNaN(value)) {
-                showStatus('Price must be a number', 'error');
-                return;
+            // ✅ allow clearing to null; reject only genuine non-numbers
+            if (value === null || value === undefined || value === '' || Number.isNaN(value)) {
+                body[field] = null;
+            } else {
+                body[field] = Number(value);
             }
-            body[field] = value;
         } else if (field === 'consignor_id') {
             body[field] = (value === null || value === 'none') ? null : parseInt(value, 10);
         } else {
@@ -282,7 +286,7 @@
             if (result.status === 'success') {
                 const rec = recentRecords.find(r => r.id === idNum);
                 if (rec) {
-                    if (field === 'store_price') rec.store_price = value;
+                    if (field === 'store_price') rec.store_price = body.store_price;
                     else if (field === 'consignor_id') rec.consignor_id = body[field];
                     else rec[field] = body[field];
                 }
@@ -314,17 +318,10 @@
             const result = await response.json();
 
             if (result.status === 'success') {
-                // Remove from local state and re-render immediately
                 recentRecords = recentRecords.filter(r => r.id !== idNum);
                 renderRecent();
-
-                // Reload from DB to make sure we're in sync (pulls the next
-                // record up into the top 20 if one exists)
                 await loadRecentRecords();
-
-                // Refresh purchase record counts
                 loadPurchases();
-
                 showStatus(`🗑️ Deleted #${idNum}`, 'success');
             } else {
                 showStatus('Delete failed: ' + (result.error || 'unknown'), 'error');
@@ -478,7 +475,7 @@
         resultsDiv.innerHTML = html;
     }
 
-    // ==================== ADD RECORD (clone from most recent) ====================
+    // ==================== ADD RECORD ====================
 
     window.addRecord = async function(index) {
         const record = searchResults[index];
@@ -499,7 +496,8 @@
 
         const sleeveId = template ? template.condition_sleeve_id : null;
         const discId = template ? template.condition_disc_id : null;
-        const price = template ? template.store_price : null;
+        // ✅ price no longer inherits from the last record; always starts null
+        const price = null;
         const consignorId = template ? template.consignor_id : null;
 
         const searchFormatSelect = document.getElementById('add-search-format');
@@ -517,7 +515,7 @@
             discogs_genre_raw: record.genre_raw || '',
             condition_sleeve_id: sleeveId,
             condition_disc_id: discId,
-            store_price: price,
+            store_price: price,            // ✅ always null
             consignor_id: consignorId,
             format_id: formatId,
             batch_id: parseInt(purchaseId),
@@ -538,7 +536,7 @@
             if (result.status === 'success') {
                 const newId = result.record?.id ?? '(unknown)';
                 const releaseNote = record.discogs_id ? ` (Discogs #${record.discogs_id})` : ' (no release ID)';
-                showStatus(`✅ Added #${newId}: ${record.artist} - ${record.title}${releaseNote}`, 'success');
+                showStatus(`✅ Added #${newId}: ${record.artist} - ${record.title}${releaseNote} (price unset)`, 'success');
 
                 searchResults = [];
                 lastSearchTerm = '';
