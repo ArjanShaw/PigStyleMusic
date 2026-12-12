@@ -1547,77 +1547,138 @@ def test_discogs_token():
             'error': str(e)
         }), 500
 
-
 @app.route('/api/records/scan-update', methods=['POST'])
 def scan_update_record():
-    """
-    Single API call to scan and update a record.
-    Expects: { "barcode": "ABC123", "location_id": 5, "location_index": 42 }
-    Returns: { "status": "success", "record": {...} } or error
-    """
     try:
         data = request.json
-        barcode = data.get('barcode')
+        barcode = (data.get('barcode') or '').strip()
         location_id = data.get('location_id')
         location_index = data.get('location_index')
-        
+
         if not barcode:
             return jsonify({'status': 'error', 'error': 'barcode required'}), 400
         if not location_id:
             return jsonify({'status': 'error', 'error': 'location_id required'}), 400
-        if not location_index:
+        if location_index is None:
             return jsonify({'status': 'error', 'error': 'location_index required'}), 400
-        
+
+        # statuses that are allowed to be reactivated to active
+        SOLD_STATUSES = (3, 4, 5)
+
         conn = get_db()
         cursor = conn.cursor()
-        
-        # Find the active record by barcode
-        cursor.execute('''
-            SELECT id, artist, title, barcode, location_id, last_seen
-            FROM records
-            WHERE (barcode = ? OR id = ?) AND status_id = 2
-        ''', (barcode, barcode))
-        
-        record = cursor.fetchone()
-        
-        if not record:
+        try:
+            cursor.execute("BEGIN IMMEDIATE")
+
+            # --- 1) barcode lookup, NO status filter, indexed ---
+            cursor.execute('''
+                SELECT r.id, r.artist, r.title, r.barcode,
+                       r.location_id, r.last_seen, r.status_id,
+                       l.name AS location_name
+                FROM records r
+                LEFT JOIN locations l ON l.id = r.location_id
+                WHERE r.barcode = ?
+                LIMIT 1
+            ''', (barcode,))
+            record = cursor.fetchone()
+
+            # --- 2) fallback: numeric id lookup ---
+            if not record and barcode.isdigit():
+                cursor.execute('''
+                    SELECT r.id, r.artist, r.title, r.barcode,
+                           r.location_id, r.last_seen, r.status_id,
+                           l.name AS location_name
+                    FROM records r
+                    LEFT JOIN locations l ON l.id = r.location_id
+                    WHERE r.id = ?
+                    LIMIT 1
+                ''', (int(barcode),))
+                record = cursor.fetchone()
+
+            if not record:
+                conn.rollback()
+                return jsonify({
+                    'status': 'error',
+                    'error': 'No record found for this barcode'
+                }), 404
+
+            current_status = record['status_id']
+            reactivated = False
+
+            # --- 3) decide what to do based on current status ---
+            if current_status == 2:
+                # already active: just move it
+                pass
+            elif current_status in SOLD_STATUSES:
+                # sold -> back to active
+                reactivated = True
+            else:
+                conn.rollback()
+                return jsonify({
+                    'status': 'error',
+                    'error': (
+                        f'Record #{record["id"]} is in status {current_status} '
+                        f'and cannot be reactivated by scan'
+                    ),
+                    'record_id': record['id'],
+                    'status_id': current_status,
+                }), 409
+
+            now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+            if reactivated:
+                cursor.execute('''
+                    UPDATE records
+                    SET status_id = 2,
+                        date_sold = NULL,
+                        location_id = ?,
+                        location_index = ?,
+                        last_seen = ?
+                    WHERE id = ?
+                ''', (location_id, location_index, now, record['id']))
+            else:
+                cursor.execute('''
+                    UPDATE records
+                    SET location_id = ?, location_index = ?, last_seen = ?
+                    WHERE id = ?
+                ''', (location_id, location_index, now, record['id']))
+
+            conn.commit()
+
+            # location name for the response
+            if record['location_id'] != location_id:
+                cursor.execute('SELECT name FROM locations WHERE id = ?', (location_id,))
+                loc = cursor.fetchone()
+                location_name = loc['name'] if loc else 'Unknown'
+            else:
+                location_name = record['location_name'] or 'Unknown'
+
+            return jsonify({
+                'status': 'success',
+                'reactivated': reactivated,
+                'previous_status_id': current_status,
+                'record': {
+                    'id': record['id'],
+                    'artist': record['artist'],
+                    'title': record['title'],
+                    'barcode': record['barcode'],
+                    'location_id': location_id,
+                    'location_name': location_name,
+                    'location_index': location_index,
+                    'last_seen': now,
+                    'status_id': 2,
+                }
+            })
+
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
             conn.close()
-            return jsonify({'status': 'error', 'error': 'No active record found for this barcode'}), 404
-        
-        now = datetime.now().isoformat()
-        
-        # Update the record in one shot
-        cursor.execute('''
-            UPDATE records
-            SET location_id = ?, location_index = ?, last_seen = ?
-            WHERE id = ?
-        ''', (location_id, location_index, now, record['id']))
-        
-        conn.commit()
-        
-        # Get location name
-        cursor.execute('SELECT name FROM locations WHERE id = ?', (location_id,))
-        loc = cursor.fetchone()
-        location_name = loc['name'] if loc else 'Unknown'
-        
-        conn.close()
-        
-        return jsonify({
-            'status': 'success',
-            'record': {
-                'id': record['id'],
-                'artist': record['artist'],
-                'title': record['title'],
-                'barcode': record['barcode'],
-                'location_id': location_id,
-                'location_name': location_name,
-                'location_index': location_index,
-                'last_seen': now
-            }
-        })
-        
+
     except Exception as e:
         app.logger.error(f"Scan update error: {str(e)}")
+        app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
 
@@ -2595,14 +2656,14 @@ def get_artists():
     conn.close()
     return jsonify({'status': 'success', 'artists': [dict(artist) for artist in artists]})
 
-
 @app.route('/records', methods=['POST'])
 def create_record():
     data = request.get_json()
     if not data:
         return jsonify({'status': 'error', 'error': 'No data provided'}), 400
 
-    required_fields = ['artist', 'title', 'store_price', 'batch_id']
+    # ✅ price is optional — removed from required_fields
+    required_fields = ['artist', 'title', 'batch_id']
     for field in required_fields:
         if field not in data or data[field] is None:
             return jsonify({'status': 'error', 'error': f'{field} is required'}), 400
@@ -2618,6 +2679,10 @@ def create_record():
         consignor_id = data.get('consignor_id')
         commission_rate = data.get('commission_rate')
         status_id = data.get('status_id', 1)
+
+        # ✅ price is optional — null/empty stays null, otherwise coerce to float
+        raw_price = data.get('store_price')
+        store_price = None if raw_price in (None, '') else float(raw_price)
 
         condition_sleeve_id = data.get('condition_sleeve_id')
         condition_disc_id = data.get('condition_disc_id')
@@ -2664,7 +2729,7 @@ def create_record():
             data.get('catalog_number', ''),
             condition_sleeve_id,
             condition_disc_id,
-            float(data.get('store_price', 0.0)),
+            store_price,                      # ✅ was: float(data.get('store_price', 0.0))
             consignor_id,
             float(commission_rate) if commission_rate else None,
             int(status_id),
@@ -2851,7 +2916,6 @@ def create_record():
         conn.close()
         return jsonify({'status': 'error', 'error': f"Database error: {str(e)}"}), 500
 
-
 @app.route('/records', methods=['GET'])
 def get_records():
     """Get records with filtering, pagination, and a generic search.
@@ -2859,13 +2923,34 @@ def get_records():
     Search behavior:
       - Pure-digit query (e.g. "696") -> exact match on id OR barcode.
       - Non-numeric query -> LIKE across barcode/artist/title/catalog_number.
+
+    Performance:
+      - The recursive genre CTE is only built when genre_ids is supplied.
+      - visible_only uses a correlated subquery that benefits from
+        idx_records_location_status_seen.
     """
     try:
         conn = get_db()
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
-        base_query = """
+        # --- Decide whether we actually need the recursive genre CTE ---
+        genre_ids_param = request.args.get('genre_ids')
+        genre_id_list = []
+        if genre_ids_param:
+            genre_id_list = [int(x.strip()) for x in genre_ids_param.split(',') if x.strip()]
+        needs_genre_cte = bool(genre_id_list)
+
+        cte_sql = f"WITH RECURSIVE {effective_genre_cte()}" if needs_genre_cte else ""
+        lg_join = (
+            "LEFT JOIN location_genres lg ON lg.location_id = r.location_id"
+            if needs_genre_cte else ""
+        )
+        effective_genre_select = (
+            "lg.effective_genre_id" if needs_genre_cte else "NULL"
+        )
+
+        base_query = f"""
             SELECT
                 r.*,
                 f.name AS format_name,
@@ -2873,7 +2958,7 @@ def get_records():
                 l.name  AS location_name,
                 lp.name AS location_parent_name,
                 l.genre_id AS location_genre_id,
-                lg.effective_genre_id AS location_effective_genre_id,
+                {effective_genre_select} AS location_effective_genre_id,
                 cd.condition_name AS disc_condition_name,
                 cd.abbreviation AS disc_abbr,
                 cd.quality_index AS disc_quality,
@@ -2893,7 +2978,7 @@ def get_records():
             LEFT JOIN d_status s ON r.status_id = s.id
             LEFT JOIN locations l  ON r.location_id = l.id
             LEFT JOIN locations lp ON l.parent_id = lp.id
-            LEFT JOIN location_genres lg ON lg.location_id = r.location_id
+            {lg_join}
             LEFT JOIN d_condition cd ON r.condition_disc_id = cd.id
             LEFT JOIN d_condition cs ON r.condition_sleeve_id = cs.id
             LEFT JOIN users u ON r.consignor_id = u.id
@@ -2903,6 +2988,7 @@ def get_records():
         where_clauses = []
         params = []
 
+        # --- Status filter (default: active only) ---
         status_ids = request.args.get('status_ids')
         if status_ids:
             ids = [int(x.strip()) for x in status_ids.split(',') if x.strip()]
@@ -2914,6 +3000,7 @@ def get_records():
             where_clauses.append("r.status_id = ?")
             params.append(2)
 
+        # --- Simple field filters ---
         artist = request.args.get('artist')
         if artist:
             where_clauses.append("r.artist LIKE ?")
@@ -2956,6 +3043,7 @@ def get_records():
                 )
                 params.extend([search_like, search_like, search_like, search_like])
 
+        # --- Location filter ---
         location_ids = request.args.get('location_ids')
         if location_ids:
             ids = [int(x.strip()) for x in location_ids.split(',') if x.strip()]
@@ -2966,6 +3054,7 @@ def get_records():
             else:
                 where_clauses.append("1=0")
 
+        # --- Format filter ---
         format_ids = request.args.get('format_ids')
         if format_ids:
             ids = [int(x.strip()) for x in format_ids.split(',') if x.strip()]
@@ -2974,14 +3063,13 @@ def get_records():
                 where_clauses.append(f"r.format_id IN ({placeholders})")
                 params.extend(ids)
 
-        genre_ids_param = request.args.get('genre_ids')
-        if genre_ids_param:
-            ids = [int(x.strip()) for x in genre_ids_param.split(',') if x.strip()]
-            if ids:
-                placeholders = ','.join(['?'] * len(ids))
-                where_clauses.append(f"lg.effective_genre_id IN ({placeholders})")
-                params.extend(ids)
+        # --- Genre filter (only added when CTE is present) ---
+        if needs_genre_cte:
+            placeholders = ','.join(['?'] * len(genre_id_list))
+            where_clauses.append(f"lg.effective_genre_id IN ({placeholders})")
+            params.extend(genre_id_list)
 
+        # --- Price filter ---
         max_price = request.args.get('max_price')
         if max_price:
             try:
@@ -2992,6 +3080,7 @@ def get_records():
             except ValueError:
                 pass
 
+        # --- Raw discogs genre filter ---
         genres = request.args.get('genres')
         if genres:
             genre_list = [x.strip() for x in genres.split(',') if x.strip()]
@@ -3006,6 +3095,7 @@ def get_records():
         if require_image:
             where_clauses.append("r.image_url IS NOT NULL AND r.image_url != ''")
 
+        # --- Date filters ---
         created_after = request.args.get('created_after')
         if created_after:
             where_clauses.append("date(r.created_at) >= date(?)")
@@ -3021,6 +3111,7 @@ def get_records():
             where_clauses.append("date(r.last_seen) <= date(?)")
             params.append(last_seen_before)
 
+        # --- Batch filter ---
         batch_id = request.args.get('batch_id')
         if batch_id is not None:
             batch_id_int = int(batch_id)
@@ -3030,6 +3121,7 @@ def get_records():
                 where_clauses.append("r.batch_id = ?")
                 params.append(batch_id_int)
 
+        # --- Consignor filter ---
         consignor_id = request.args.get('consignor_id')
         if consignor_id:
             try:
@@ -3038,6 +3130,7 @@ def get_records():
             except ValueError:
                 pass
 
+        # --- Per-bin visibility rule ---
         visible_only = request.args.get('visible_only', 'false').lower() == 'true'
         if visible_only:
             where_clauses.append("""
@@ -3058,20 +3151,25 @@ def get_records():
 
         where_sql = (" AND " + " AND ".join(where_clauses)) if where_clauses else ""
 
+        # --- Count query (uses CTE only when genre filter is present) ---
         count_query = f"""
-            WITH RECURSIVE {effective_genre_cte()}
+            {cte_sql}
             SELECT COUNT(*) AS total
             FROM records r
             LEFT JOIN locations l  ON r.location_id = l.id
             LEFT JOIN locations lp ON l.parent_id = lp.id
-            LEFT JOIN location_genres lg ON lg.location_id = r.location_id
+            {lg_join}
             WHERE 1=1 {where_sql}
         """
         cursor.execute(count_query, params)
         total = cursor.fetchone()['total']
 
+        # --- Ordering ---
         order_by = request.args.get('order_by', 'created_at')
-        allowed_order_columns = ['id', 'created_at', 'last_seen', 'artist', 'title', 'store_price', 'status_id', 'format_id']
+        allowed_order_columns = [
+            'id', 'created_at', 'last_seen', 'artist', 'title',
+            'store_price', 'status_id', 'format_id',
+        ]
         if order_by not in allowed_order_columns:
             order_by = 'created_at'
         order_dir = request.args.get('order_dir', 'DESC').upper()
@@ -3079,6 +3177,7 @@ def get_records():
             order_dir = 'DESC'
         order_sql = f" ORDER BY r.{order_by} {order_dir}"
 
+        # --- Pagination ---
         limit = request.args.get('limit')
         offset = request.args.get('offset')
         pagination_sql = ""
@@ -3090,7 +3189,7 @@ def get_records():
             params.append(int(offset))
 
         final_query = f"""
-            WITH RECURSIVE {effective_genre_cte()}
+            {cte_sql}
             {base_query} {where_sql} {order_sql} {pagination_sql}
         """
         cursor.execute(final_query, params)
@@ -3118,6 +3217,7 @@ def get_records():
         app.logger.error(f"Error in get_records: {e}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
+
 
 @app.route('/api/returns/process', methods=['POST'])
 @login_required
@@ -4535,23 +4635,22 @@ def upload_bill_of_sale():
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
-
 @app.route('/records/<int:record_id>', methods=['PUT'])
 def update_record(record_id):
     data = request.get_json()
     if not data:
         return jsonify({'status': 'error', 'error': 'No data provided'}), 400
-    
+
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute('SELECT id FROM records WHERE id = ?', (record_id,))
     if not cursor.fetchone():
         conn.close()
         return jsonify({'status': 'error', 'error': 'Record not found'}), 404
-    
+
     update_fields = []
     update_values = []
-    
+
     allowed_fields = [
         'artist', 'title', 'barcode', 'image_url', 'catalog_number',
         'condition_sleeve_id', 'condition_disc_id', 'store_price',
@@ -4559,22 +4658,46 @@ def update_record(record_id):
         'discogs_genre_raw', 'date_sold', 'last_seen',
         'format_id', 'location_id', 'location_index', 'missing'
     ]
-    
-    for key, value in data.items():
-        if key in allowed_fields:
-            update_fields.append(f"{key} = ?")
-            update_values.append(value)
-    
+
+    # ✅ presence check on allowed_fields so {"store_price": null} clears the price
+    for key in allowed_fields:
+        if key not in data:
+            continue
+
+        value = data[key]
+
+        # ✅ type coercion that preserves null/empty as NULL
+        if key in ('store_price', 'commission_rate'):
+            value = None if value in (None, '') else float(value)
+        elif key in (
+            'condition_sleeve_id', 'condition_disc_id',
+            'consignor_id', 'status_id', 'format_id',
+            'location_id', 'location_index'
+        ):
+            value = None if value in (None, '', 'none') else int(value)
+        elif key == 'missing':
+            value = None if value in (None, '') else int(bool(value))
+        # text fields (artist, title, barcode, image_url, catalog_number,
+        # notes, discogs_genre_raw, date_sold, last_seen) pass through as-is
+
+        update_fields.append(f"{key} = ?")
+        update_values.append(value)
+
     if not update_fields:
         conn.close()
         return jsonify({'status': 'error', 'error': 'No fields to update'}), 400
-    
+
     update_values.append(record_id)
-    cursor.execute(f"UPDATE records SET {', '.join(update_fields)} WHERE id = ?", update_values)
-    conn.commit()
+    try:
+        cursor.execute(f"UPDATE records SET {', '.join(update_fields)} WHERE id = ?", update_values)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        conn.close()
+        return jsonify({'status': 'error', 'error': f"Database error: {str(e)}"}), 500
+
     conn.close()
     return jsonify({'status': 'success', 'message': 'Record updated'})
-
 
 @app.route('/records/<int:record_id>', methods=['DELETE'])
 def delete_record(record_id):
@@ -6742,8 +6865,9 @@ def get_created_at_distribution_stats():
 @role_required(['admin'])
 def bulk_mark_paid_orders_sold():
     """
-    Find all Discogs orders with status 'Payment Received',
+    Find all Discogs orders with status 'Payment Received' or 'Shipped',
     extract PIGSTYLE IDs from items, and mark those records as sold (status_id = 4).
+    Does not touch any price columns.
     """
     try:
         TOKEN = os.environ.get('DISCOGS_USER_TOKEN')
@@ -6752,9 +6876,12 @@ def bulk_mark_paid_orders_sold():
 
         handler = DiscogsHandler(TOKEN)
 
-        all_orders = handler.get_all_orders(status='Payment Received')
+        all_orders = []
+        for status in ('Payment Received', 'Shipped'):
+            all_orders.extend(handler.get_all_orders(status=status) or [])
+
         if not all_orders:
-            return jsonify({'status': 'success', 'message': 'No Payment Received orders found',
+            return jsonify({'status': 'success', 'message': 'No matching orders found',
                             'marked': 0, 'skipped': 0, 'not_found': 0, 'details': []})
 
         conn = get_db()
@@ -6779,7 +6906,6 @@ def bulk_mark_paid_orders_sold():
                     continue
 
                 pid = int(match.group(1))
-                sale_price = item.get('price', 0) or 0
 
                 cursor.execute('SELECT id, status_id, artist, title FROM records WHERE id = ?', (pid,))
                 rec = cursor.fetchone()
@@ -6797,18 +6923,16 @@ def bulk_mark_paid_orders_sold():
                 cursor.execute('''
                     UPDATE records
                     SET status_id = 4,
-                        store_price = ?,
                         date_sold = ?
                     WHERE id = ?
-                ''', (sale_price, today, pid))
+                ''', (today, pid))
                 marked += 1
                 details.append({
                     'pigstyle_id': pid,
                     'order_id': order_id,
                     'result': 'marked_sold',
                     'artist': rec['artist'],
-                    'title': rec['title'],
-                    'sale_price': sale_price
+                    'title': rec['title']
                 })
 
         conn.commit()
@@ -6829,6 +6953,7 @@ def bulk_mark_paid_orders_sold():
         app.logger.error(f"Bulk mark sold error: {str(e)}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
+
 
 @app.route('/api/price-estimate-v3', methods=['POST'])
 def price_estimate_v3():
@@ -8661,57 +8786,111 @@ def accounting_get_bank_transactions():
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
  
-# ==================== DISCOGS ORDERS ENDPOINTS ====================
+# ==================== DISCOGS ORDER ENDPOINTS ====================
 
 @app.route('/api/discogs/orders', methods=['GET'])
 def get_discogs_orders():
     """
     Get orders from Discogs API.
+
+    Self-contained: no external helpers. Parses PigStyle IDs from
+    condition_comments AND comments (plus fallbacks), and looks up
+    record_status_id inline for each item.
+
+    The PigStyle ID is currently written into condition_comments by
+    create_discogs_listing_single. It is intended to move to the listing
+    comments field. We parse both, so this works either way.
     """
     try:
+        import re
+        import html as _html
+
         TOKEN = os.environ.get('DISCOGS_USER_TOKEN')
         if not TOKEN:
             return jsonify({
                 'status': 'error',
                 'error': 'Discogs token not configured'
             }), 500
-        
+
         status = request.args.get('status')
         page = request.args.get('page', 1, type=int)
         per_page = request.args.get('per_page', 50, type=int)
         fetch_all = request.args.get('all', 'false').lower() == 'true'
-        
+
         handler = DiscogsHandler(TOKEN)
-        
+
         if fetch_all:
             orders = handler.get_all_orders(status=status)
-            
-            return jsonify({
-                'status': 'success',
-                'orders': orders,
-                'total': len(orders),
-                'pagination': {
-                    'page': 1,
-                    'per_page': len(orders),
-                    'pages': 1,
-                    'items': len(orders)
-                }
-            })
+            pagination = {
+                'page': 1,
+                'per_page': len(orders),
+                'pages': 1,
+                'items': len(orders)
+            }
         else:
             result = handler.get_orders(status=status, page=page, per_page=per_page)
-            
             if not result['success']:
                 return jsonify({
                     'status': 'error',
                     'error': result.get('error', 'Failed to fetch orders')
                 }), 500
-            
-            return jsonify({
-                'status': 'success',
-                'orders': result['orders'],
-                'pagination': result['pagination']
-            })
-            
+            orders = result['orders']
+            pagination = result['pagination']
+
+        # --- Inline enrichment: parse PigStyle ID + look up status ---
+        pigstyle_re = re.compile(r'\[\s*PIGSTYLE\s+ID\s*:\s*(\d+)\s*\]', re.IGNORECASE)
+
+        conn = get_db()
+        cursor = conn.cursor()
+        try:
+            for order in orders:
+                for item in (order.get('items') or []):
+                    # Gather every candidate string that might hold the tag.
+                    candidates = []
+                    for key in ('condition_comments', 'comments', 'notes', 'private_comments'):
+                        v = item.get(key)
+                        if v:
+                            candidates.append(v if isinstance(v, str) else str(v))
+                    listing = item.get('listing') or {}
+                    for key in ('comments', 'notes', 'listing_comments'):
+                        v = listing.get(key)
+                        if v:
+                            candidates.append(v if isinstance(v, str) else str(v))
+                    for key in ('description', 'release_description'):
+                        v = item.get(key)
+                        if v:
+                            candidates.append(v if isinstance(v, str) else str(v))
+                    release = item.get('release') or {}
+                    v = release.get('description')
+                    if v:
+                        candidates.append(v if isinstance(v, str) else str(v))
+
+                    pid = None
+                    for s in candidates:
+                        m = pigstyle_re.search(_html.unescape(s))
+                        if m:
+                            pid = int(m.group(1))
+                            break
+
+                    item['pigstyle_id'] = pid
+                    item['record_status_id'] = None
+                    if pid is not None:
+                        cursor.execute(
+                            'SELECT status_id FROM records WHERE id = ?', (pid,)
+                        )
+                        row = cursor.fetchone()
+                        if row:
+                            item['record_status_id'] = row['status_id']
+        finally:
+            conn.close()
+
+        return jsonify({
+            'status': 'success',
+            'orders': orders,
+            'total': len(orders),
+            'pagination': pagination
+        })
+
     except Exception as e:
         app.logger.error(f"Error fetching Discogs orders: {str(e)}")
         app.logger.error(traceback.format_exc())
@@ -8727,56 +8906,90 @@ def get_discogs_orders():
 def get_discogs_order_detail(order_id):
     """
     Get detailed information for a specific Discogs order.
-    Adds record_status_id for each item (if the PigStyle ID is found).
+
+    Self-contained: no external helpers. Parses PigStyle IDs from
+    condition_comments AND comments (plus fallbacks), and looks up
+    record_status_id inline for each item.
+
+    For each item, attaches:
+      - pigstyle_id       : integer PigStyle ID parsed from condition_comments
+                            or comments, or None
+      - record_status_id  : current records.status_id, or None
     """
     try:
+        import re
+        import html as _html
+
         TOKEN = os.environ.get('DISCOGS_USER_TOKEN')
         if not TOKEN:
             return jsonify({
                 'status': 'error',
                 'error': 'Discogs token not configured'
             }), 500
-        
+
         handler = DiscogsHandler(TOKEN)
         result = handler.get_order_details(order_id)
-        
+
         if not result['success']:
             return jsonify({
                 'status': 'error',
                 'error': result.get('error', 'Failed to fetch order')
             }), 500
-        
+
         order = result['order']
-        items = order.get('items', [])
-        
+        items = order.get('items') or []
+
+        # --- Inline enrichment: parse PigStyle ID + look up status ---
+        pigstyle_re = re.compile(r'\[\s*PIGSTYLE\s+ID\s*:\s*(\d+)\s*\]', re.IGNORECASE)
+
         conn = get_db()
         cursor = conn.cursor()
-        
-        for item in items:
-            condition_comments = item.get('condition_comments', '')
-            pigstyle_id = None
-            if condition_comments:
-                match = re.search(r'\[PIGSTYLE ID:\s*(\d+)\]', condition_comments, re.IGNORECASE)
-                if match:
-                    pigstyle_id = int(match.group(1))
-            
-            if pigstyle_id:
-                cursor.execute('SELECT status_id FROM records WHERE id = ?', (pigstyle_id,))
-                row = cursor.fetchone()
-                if row:
-                    item['record_status_id'] = row['status_id']
-                else:
-                    item['record_status_id'] = None
-            else:
+        try:
+            for item in items:
+                # Gather every candidate string that might hold the tag.
+                candidates = []
+                for key in ('condition_comments', 'comments', 'notes', 'private_comments'):
+                    v = item.get(key)
+                    if v:
+                        candidates.append(v if isinstance(v, str) else str(v))
+                listing = item.get('listing') or {}
+                for key in ('comments', 'notes', 'listing_comments'):
+                    v = listing.get(key)
+                    if v:
+                        candidates.append(v if isinstance(v, str) else str(v))
+                for key in ('description', 'release_description'):
+                    v = item.get(key)
+                    if v:
+                        candidates.append(v if isinstance(v, str) else str(v))
+                release = item.get('release') or {}
+                v = release.get('description')
+                if v:
+                    candidates.append(v if isinstance(v, str) else str(v))
+
+                pid = None
+                for s in candidates:
+                    m = pigstyle_re.search(_html.unescape(s))
+                    if m:
+                        pid = int(m.group(1))
+                        break
+
+                item['pigstyle_id'] = pid
                 item['record_status_id'] = None
-        
-        conn.close()
-        
+                if pid is not None:
+                    cursor.execute(
+                        'SELECT status_id FROM records WHERE id = ?', (pid,)
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        item['record_status_id'] = row['status_id']
+        finally:
+            conn.close()
+
         return jsonify({
             'status': 'success',
             'order': order
         })
-        
+
     except Exception as e:
         app.logger.error(f"Error fetching Discogs order detail: {str(e)}")
         app.logger.error(traceback.format_exc())
@@ -8786,95 +8999,85 @@ def get_discogs_order_detail(order_id):
         }), 500
 
 
+
 @app.route('/api/records/mark-sold-on-discogs', methods=['POST'])
 @login_required
 @role_required(['admin'])
 def mark_sold_on_discogs():
     """
-    Mark a record as sold on Discogs.
+    Mark a record as sold on Discogs. Works regardless of Discogs order state.
     """
     try:
-        data = request.json
+        data = request.json or {}
         record_id = data.get('record_id')
-        sale_price = data.get('sale_price')
-        
+        sale_price = data.get('sale_price')  # optional
+
         if not record_id:
             return jsonify({'status': 'error', 'error': 'record_id is required'}), 400
-        
-        if sale_price is None:
-            return jsonify({'status': 'error', 'error': 'sale_price is required'}), 400
-        
+
         conn = get_db()
         cursor = conn.cursor()
-        
+
         cursor.execute('SELECT id, artist, title, status_id FROM records WHERE id = ?', (record_id,))
         record = cursor.fetchone()
-        
+
         if not record:
             conn.close()
             return jsonify({'status': 'error', 'error': f'Record #{record_id} not found'}), 404
-        
-        if record['status_id'] == 3 or record['status_id'] == 4:
+
+        # 3 = sold, 4 = sold_on_discogs, 5 = sold online — all terminal
+        if record['status_id'] in (3, 4, 5):
             conn.close()
             return jsonify({
-                'status': 'error', 
-                'error': f'Record #{record_id} is already marked as sold (status_id: {record["status_id"]})'
+                'status': 'error',
+                'error': f'Record #{record_id} is already sold (status_id: {record["status_id"]})'
             }), 400
-        
-        cursor.execute('''
-            UPDATE records 
-            SET status_id = 4, 
-                actual_sale_price = ?, 
-                date_sold = CURRENT_DATE
-            WHERE id = ?
-        ''', (sale_price, record_id))
-        
+
+        if sale_price is not None:
+            cursor.execute('''
+                UPDATE records
+                SET status_id = 4,
+                    actual_sale_price = ?,
+                    date_sold = CURRENT_DATE
+                WHERE id = ?
+            ''', (sale_price, record_id))
+        else:
+            cursor.execute('''
+                UPDATE records
+                SET status_id = 4,
+                    date_sold = CURRENT_DATE
+                WHERE id = ?
+            ''', (record_id,))
+
         conn.commit()
-        
+
         cursor.execute('''
             SELECT id, artist, title, status_id, actual_sale_price, date_sold
-            FROM records 
-            WHERE id = ?
+            FROM records WHERE id = ?
         ''', (record_id,))
-        
-        updated_record = cursor.fetchone()
+        updated = cursor.fetchone()
         conn.close()
-        
-        app.logger.info(f"✅ Record #{record_id} marked as sold on Discogs for ${sale_price}")
-        
+
+        app.logger.info(f"✅ Record #{record_id} marked as sold_on_discogs")
+
         return jsonify({
             'status': 'success',
             'message': f'Record #{record_id} marked as sold on Discogs',
             'record': {
-                'id': updated_record['id'],
-                'artist': updated_record['artist'],
-                'title': updated_record['title'],
-                'status_id': updated_record['status_id'],
-                'actual_sale_price': float(updated_record['actual_sale_price']) if updated_record['actual_sale_price'] else None,
-                'date_sold': updated_record['date_sold']
+                'id': updated['id'],
+                'artist': updated['artist'],
+                'title': updated['title'],
+                'status_id': updated['status_id'],
+                'actual_sale_price': float(updated['actual_sale_price']) if updated['actual_sale_price'] else None,
+                'date_sold': updated['date_sold']
             }
         })
-        
+
     except Exception as e:
         app.logger.error(f"Error marking record as sold on Discogs: {str(e)}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
- # ============================================================
-# MANUAL JOURNAL ENTRIES ENDPOINT
-# ============================================================
-# Returns raw journal_entries_simple rows where source_type = 'manual',
-# joined with account names for both the post_from and post_to sides.
-#
-# Each row represents ONE side of a double entry. A typical manual
-# entry contributes TWO rows to the client: the "from" side (which
-# debits/credits the source account) and the "to" side (which does
-# the mirror). The client is expected to normalize these into the
-# shape used by the transaction aggregator.
-#
-# Amounts are returned in CENTS (as stored in journal_entries_simple)
-# to keep the raw data faithful. The client divides by 100.
-# ============================================================
 
 @app.route('/api/accounting/manual-entries', methods=['GET'])
 @login_required

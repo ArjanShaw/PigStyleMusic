@@ -18,6 +18,9 @@
 //
 // Both posts include the location display string AND location_index.
 //
+// Records whose barcode starts with "-dupl-" are NEVER posted.
+// They are filtered out in fetchPostableRecordsForLeaves().
+//
 // Backend endpoints used:
 //   GET    /api/locations
 //   POST   /api/locations
@@ -83,6 +86,19 @@
 
     function sleep(ms) {
         return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    // ================================================================
+    //  POST FILTER: never post -dupl- barcodes
+    // ================================================================
+
+    // A record is postable only if its barcode is empty OR does not
+    // start with "-dupl-". This mirrors the duplicate-marker convention
+    // used in the records table (e.g. "-dupl-220000003419").
+    function isPostableRecord(rec) {
+        const bc = (rec && rec.barcode ? String(rec.barcode) : '').trim();
+        if (!bc) return true;                       // no barcode = fine
+        return !bc.toLowerCase().startsWith('-dupl-');
     }
 
     // ================================================================
@@ -408,7 +424,8 @@
                 artist: rec.artist || '',
                 title: rec.title || '',
                 format_name: rec.format_name || '',
-                location_index: rec.location_index
+                location_index: rec.location_index,
+                barcode: rec.barcode || ''
             }));
 
             expandedState.set(locationId, { loading: false, error: null, records });
@@ -464,6 +481,12 @@
                 ? `<span style="background: #eceff1; padding: 1px 6px; border-radius: 4px; font-size: 10px; color: #455a64; font-weight: 600;">#${rec.location_index}</span>`
                 : '';
 
+            const isDupl = (rec.barcode || '').toLowerCase().startsWith('-dupl-');
+            const duplBadge = isDupl
+                ? `<span title="This record has a duplicate-marker barcode and will NOT be posted to eBay/Discogs"
+                          style="background: #fdecea; color: #c62828; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 600;">🚫 no-post</span>`
+                : '';
+
             return `
                 <tr style="border-bottom: 1px solid #f5f5f5;">
                     <td style="padding: 4px 8px; font-size: 11px; color: #666; font-family: monospace; white-space: nowrap;">
@@ -480,6 +503,7 @@
                     </td>
                     <td style="padding: 4px 8px; text-align: right;">
                         ${idx}
+                        ${duplBadge}
                     </td>
                 </tr>
             `;
@@ -1006,9 +1030,14 @@
     //  POST SELECTED - client-side loop, existing endpoints
     // ================================================================
 
+    // Collects records from all leaf locations, de-duplicated by id,
+    // and EXCLUDES any record whose barcode starts with "-dupl-".
+    // The number of excluded records is returned alongside the list so
+    // the caller can surface it in the summary.
     async function fetchPostableRecordsForLeaves(leafIds) {
         const allRecords = [];
         const seenIds = new Set();
+        let skippedDupl = 0;
 
         for (const locId of leafIds) {
             const url = `${API_BASE}/records?status_ids=2&visible_only=true&hide_consigned=true&location_ids=${locId}`;
@@ -1022,11 +1051,16 @@
 
             for (const rec of (d.records || [])) {
                 if (seenIds.has(rec.id)) continue;
+                if (!isPostableRecord(rec)) {
+                    skippedDupl++;
+                    continue;
+                }
                 seenIds.add(rec.id);
                 allRecords.push(rec);
             }
         }
-        return allRecords;
+
+        return { records: allRecords, skippedDupl };
     }
 
     async function postSelectedToEbay() {
@@ -1041,6 +1075,7 @@
         if (!confirm(
             `Post records from ${selectedIds.size} selected location(s) to eBay?\n\n` +
             `This will resolve to ${leafIds.length} leaf location(s).\n\n` +
+            `Records with "-dupl-" barcodes will be skipped.\n\n` +
             `Continue?`
         )) return;
 
@@ -1051,10 +1086,14 @@
 
         try {
             showStatus(`${statusPrefix} Loading records from ${leafIds.length} leaf location(s)...`, 'info');
-            const records = await fetchPostableRecordsForLeaves(leafIds);
+            const { records, skippedDupl } = await fetchPostableRecordsForLeaves(leafIds);
 
             if (records.length === 0) {
-                showStatus(`${statusPrefix} No eligible records found in selected locations.`, 'error');
+                showStatus(
+                    `${statusPrefix} No eligible records found in selected locations.` +
+                    (skippedDupl > 0 ? ` (${skippedDupl} skipped: -dupl- barcode)` : ''),
+                    'error'
+                );
                 return;
             }
 
@@ -1134,6 +1173,9 @@
             } else {
                 summary = `${statusPrefix} done. ✅ ${success} posted, ❌ ${failed} failed.`;
             }
+            if (skippedDupl > 0) {
+                summary += ` 🚫 ${skippedDupl} skipped (-dupl- barcode).`;
+            }
 
             showStatus(
                 errors.length > 0
@@ -1163,6 +1205,7 @@
         if (!confirm(
             `Post records from ${selectedIds.size} selected location(s) to Discogs?\n\n` +
             `This will resolve to ${leafIds.length} leaf location(s).\n\n` +
+            `Records with "-dupl-" barcodes will be skipped.\n\n` +
             `Continue?`
         )) return;
 
@@ -1173,10 +1216,14 @@
 
         try {
             showStatus(`${statusPrefix} Loading records from ${leafIds.length} leaf location(s)...`, 'info');
-            const records = await fetchPostableRecordsForLeaves(leafIds);
+            const { records, skippedDupl } = await fetchPostableRecordsForLeaves(leafIds);
 
             if (records.length === 0) {
-                showStatus(`${statusPrefix} No eligible records found in selected locations.`, 'error');
+                showStatus(
+                    `${statusPrefix} No eligible records found in selected locations.` +
+                    (skippedDupl > 0 ? ` (${skippedDupl} skipped: -dupl- barcode)` : ''),
+                    'error'
+                );
                 return;
             }
 
@@ -1266,6 +1313,9 @@
                 summary = `${statusPrefix} ⏹️ Cancelled. ✅ ${success} posted, ❌ ${failed} failed, ${skipped} skipped.`;
             } else {
                 summary = `${statusPrefix} done. ✅ ${success} posted, ❌ ${failed} failed.`;
+            }
+            if (skippedDupl > 0) {
+                summary += ` 🚫 ${skippedDupl} skipped (-dupl- barcode).`;
             }
 
             showStatus(

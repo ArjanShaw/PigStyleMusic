@@ -2,6 +2,14 @@
 // FILE: /static/js/app.js
 // Page navigation with engagement-style horizontal slide track
 // for CUSTOMER tiles; admin tiles render the old hard-swap way.
+//
+// TILE INIT CONTRACT:
+//   Most tiles still expose a global init function that app.js calls
+//   after injecting the tile HTML. The mapping lives in INIT_MAP below.
+//
+//   EXCEPTION: 'discogs' is self-initializing. Its script listens for
+//   the `pageChange` event and wires itself up. app.js does NOT call
+//   an init for it.
 // ================================================================
 
 // ==================== STATE ====================
@@ -42,6 +50,52 @@ const ADMIN_TILES = [
     'unaccounted-records',
     'dashboard', 'login'
 ];
+
+// Tiles that self-initialize via the `pageChange` event.
+// app.js will NOT call an init for these.
+const SELF_INIT_TILES = new Set(['discogs']);
+
+// Per-tile init function names (global). Ignored for SELF_INIT_TILES.
+const INIT_MAP = {
+    'shop': 'initShop',
+    'merch': 'initMerch',
+    'events': 'initEvents',
+    'connect': 'initConnect',
+    'cart': 'initCart',
+    'email': 'initEmail',
+    'login': 'initLogin',
+    'dashboard': 'initDashboard',
+    'consignor-overview': 'initConsignorOverview',
+    'add-records': 'initAddRecords',
+    'accounting': 'initAccounting',
+    'purchases': 'initPurchases',
+    'scan': 'initScan',
+    'post-to-ebay': 'initPostToEbay',
+    'edit-records': 'initEditRecords',
+    'accessories': 'initAccessories',
+    'custom-labels': 'initCustomLabels',
+    'shipping-labels': 'initShippingLabels',
+    'custom-checkout': 'initCustomCheckout',
+    'email-subscriptions': 'initEmailSubscriptions',
+    'record-orders': 'initRecordOrders',
+    'feedback': 'initFeedback',
+    'sticky-notes': 'initStickyNotes',
+    'stats': 'initStats',
+    'creditors': 'initCreditors',
+    'users': 'initUsers',
+    'print-settings': 'initPrintSettings',
+    'store-settings': 'initStoreSettings',
+    'gift-cards': 'initGiftCards',
+    'config-keys': 'initConfigKeys',
+    'locations-admin': 'initLocationsAdmin',
+    'cache-management': 'initCacheManagement',
+    'system-info': 'initSystemInfo',
+    'db-query': 'initDbQuery',
+    'email-list': 'initEmailList',
+    'confirmation': 'initConfirmation',
+    'online-orders': 'initOnlineOrders',
+    'unaccounted-records': 'initUnaccountedRecords'
+};
 
 let slideTrackEl    = null;
 let slideDotsEl     = null;
@@ -133,55 +187,15 @@ function updateMenu() {
     }
 }
 
-// ==================== INIT MAP ====================
-// 'new', 'new-arrivals', 'order', 'alerts' removed — handled inside initShop
-const INIT_MAP = {
-    'shop': 'initShop',
-    'merch': 'initMerch',
-    'events': 'initEvents',
-    'connect': 'initConnect',
-    'cart': 'initCart',
-    'email': 'initEmail',
-    'login': 'initLogin',
-    'dashboard': 'initDashboard',
-    'consignor-overview': 'initConsignorOverview',
-    'add-records': 'initAddRecords',
-    'accounting': 'initAccounting',
-    'purchases': 'initPurchases',
-    'scan': 'initScan',
-    'discogs': 'initDiscogsHub',
-    'post-to-ebay': 'initPostToEbay',
-    'edit-records': 'initEditRecords',
-    'accessories': 'initAccessories',
-    'custom-labels': 'initCustomLabels',
-    'shipping-labels': 'initShippingLabels',
-    'custom-checkout': 'initCustomCheckout',
-    'email-subscriptions': 'initEmailSubscriptions',
-    'record-orders': 'initRecordOrders',
-    'feedback': 'initFeedback',
-    'sticky-notes': 'initStickyNotes',
-    'stats': 'initStats',
-    'creditors': 'initCreditors',
-    'users': 'initUsers',
-    'print-settings': 'initPrintSettings',
-    'store-settings': 'initStoreSettings',
-    'gift-cards': 'initGiftCards',
-    'config-keys': 'initConfigKeys',
-    'locations-admin': 'initLocationsAdmin',
-    'cache-management': 'initCacheManagement',
-    'system-info': 'initSystemInfo',
-    'db-query': 'initDbQuery',
-    'email-list': 'initEmailList',
-    'confirmation': 'initConfirmation',
-    'online-orders': 'initOnlineOrders',
-    'unaccounted-records': 'initUnaccountedRecords'
-};
-
 // ==================== INIT DISPATCH HELPER ====================
-// Calls window[fnName] if defined. If the script that defines it hasn't
-// loaded yet when the tile is navigated to, warn and retry for ~3s
-// instead of silently skipping (which leaves the tile's buttons unwired).
+// Skips entirely for tiles in SELF_INIT_TILES — those listen for
+// the `pageChange` event instead.
 function runTileInit(page, mode) {
+    if (SELF_INIT_TILES.has(page)) {
+        console.log('🔧 Skipping app.js init for self-initializing tile:', page);
+        return;
+    }
+
     const initFn = INIT_MAP[page];
     if (!initFn) return;
 
@@ -559,15 +573,20 @@ async function renderAdminPage(page, btnElement) {
             };
         });
 
+        // Init: app.js calls INIT_MAP for most tiles; 'discogs' is
+        // in SELF_INIT_TILES and is skipped here — it listens for
+        // the `pageChange` event below.
         runTileInit(page, 'admin');
+
+        // Always dispatch pageChange AFTER the HTML is in the DOM.
+        // Self-init tiles (e.g. discogs) rely on this.
+        document.dispatchEvent(new CustomEvent('pageChange', {
+            detail: { page, mode: 'admin' }
+        }));
 
         if (page === 'confirmation' && typeof window.checkSquareReturn === 'function') {
             console.log('🔵 Confirmation page loaded, checking for order...');
         }
-
-        document.dispatchEvent(new CustomEvent('pageChange', {
-            detail: { page, mode: 'admin' }
-        }));
 
     } catch (err) {
         console.error('❌ Failed to load admin page:', page, err);

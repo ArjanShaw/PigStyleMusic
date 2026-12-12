@@ -1,6 +1,15 @@
 // ================================================================
 // FILE: /static/js/discogs-orders.js
-// Discogs Orders tile — self-contained, loads orders on demand
+// Discogs Orders tile — self-initializing.
+//
+// Listens for the `pageChange` event dispatched by app.js after the
+// tile's HTML has been injected. When the event reports page ===
+// 'discogs', it wires the tile and auto-loads orders.
+//
+// On load, any item on an order whose status is "Shipped" or
+// "Payment Received" is automatically marked as Sold on Discogs
+// (records.status_id = 4), provided it's currently Active (status_id = 2).
+// A popup lists everything that was auto-marked.
 // ================================================================
 
 (function() {
@@ -10,13 +19,28 @@
         ? 'http://localhost:5000'
         : 'https://www.pigstylemusic.com';
 
-    // Orders-related state
+    // Discogs order statuses that trigger auto-mark-sold on load.
+    const AUTO_SOLD_STATUSES = new Set([
+        'Shipped',
+        'Payment Received'
+    ]);
+
     let discogsOrders = [];
     let discogsCurrentOrderId = null;
+    let discogsMarkingIds = new Set();
 
-    // Shipping label modal state
-    let discogsSelectedLabelPosition = 'LT';
-    let discogsPendingLabelOrder = null;
+    // In-flight guard so re-entering the tile while a load is already
+    // running doesn't fire a second fetch.
+    let discogsLoadInFlight = false;
+
+    // Simple cache so re-entering the tile within 60s doesn't re-hit
+    // the Discogs API. Auto-mark-sold is only attempted on a fresh load.
+    let discogsLastLoadAt = 0;
+    const DISCOGS_CACHE_MS = 60 * 1000;
+
+    // ----------------------------------------------------------------
+    // HELPERS
+    // ----------------------------------------------------------------
 
     function getHeaders() {
         const headers = { 'Content-Type': 'application/json' };
@@ -52,9 +76,46 @@
         }
     }
 
-    // ----------------------------------------------------------------
-    // STATUS MESSAGE
-    // ----------------------------------------------------------------
+    function orderBuyer(o) {
+        if (!o) return '—';
+        return (
+            o.buyer_username ||
+            o.buyer_name ||
+            (o.buyer && (o.buyer.username || o.buyer.name)) ||
+            '—'
+        );
+    }
+
+    function orderTotal(o) {
+        if (!o) return '—';
+        if (o.total_amount != null) return formatMoney(o.total_amount);
+        if (o.total && o.total.value != null) return formatMoney(o.total.value);
+        if (typeof o.total === 'number') return formatMoney(o.total);
+        return '—';
+    }
+
+    function orderDate(o) {
+        if (!o) return '—';
+        return formatDate(o.created_at || o.created || o.date);
+    }
+
+    function orderDateRaw(o) {
+        if (!o) return '';
+        return o.created_at || o.created || o.date || '';
+    }
+
+    function orderIdOf(o) {
+        if (!o) return '';
+        return o.order_id || o.id || '';
+    }
+
+    function itemReleaseLabel(item) {
+        return (
+            (item.release && item.release.description) ||
+            item.title ||
+            '—'
+        );
+    }
 
     function showDiscogsOrdersStatus(message, type) {
         const el = document.getElementById('discogs-orders-status-msg');
@@ -82,25 +143,216 @@
     }
 
     // ----------------------------------------------------------------
+    // AUTO-MARK-SOLD POPUP
+    // ----------------------------------------------------------------
+
+    function showAutoMarkedPopup(marked) {
+        if (!marked || marked.length === 0) return;
+
+        // Build a simple modal overlay listing what was marked.
+        const existing = document.getElementById('discogs-automark-popup');
+        if (existing) existing.remove();
+
+        const overlay = document.createElement('div');
+        overlay.id = 'discogs-automark-popup';
+        overlay.style.cssText = `
+            position: fixed; inset: 0; background: rgba(0,0,0,0.45);
+            z-index: 10000; display: flex; align-items: center; justify-content: center;
+            padding: 20px;
+        `;
+
+        const rows = marked.map(m => `
+            <tr style="border-bottom:1px solid #f0f0f0;">
+                <td style="padding:6px 8px; color:#333; font-weight:600;">#${escapeHtml(String(m.record_id))}</td>
+                <td style="padding:6px 8px; color:#333;">${escapeHtml(m.label)}</td>
+                <td style="padding:6px 8px; color:#666;">${escapeHtml(m.order_id)}</td>
+                <td style="padding:6px 8px; color:#666;">${escapeHtml(m.order_status)}</td>
+            </tr>
+        `).join('');
+
+        overlay.innerHTML = `
+            <div style="
+                background:white; border-radius:12px; max-width:720px; width:100%;
+                max-height:80vh; overflow:hidden; display:flex; flex-direction:column;
+                box-shadow:0 10px 40px rgba(0,0,0,0.25);
+            ">
+                <div style="
+                    padding:16px 20px; border-bottom:1px solid #eee;
+                    display:flex; justify-content:space-between; align-items:center;
+                ">
+                    <div style="font-size:16px; font-weight:700; color:#1b5e20;">
+                        ✓ ${marked.length} record(s) auto-marked Sold on Discogs
+                    </div>
+                    <button id="discogs-automark-close"
+                            style="background:none; border:none; font-size:22px; cursor:pointer; color:#666; line-height:1;">
+                        &times;
+                    </button>
+                </div>
+                <div style="padding:8px 20px 4px; color:#666; font-size:13px;">
+                    These items appeared on orders with status
+                    <strong>Shipped</strong> or <strong>Payment Received</strong>
+                    and were still Active. Their status is now <strong>Sold on Discogs</strong> (status_id = 4).
+                </div>
+                <div style="overflow-y:auto; padding:0 20px 20px;">
+                    <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                        <thead>
+                            <tr style="background:#f1f3f5; border-bottom:2px solid #dee2e6;">
+                                <th style="padding:6px 8px; text-align:left; color:#495057;">Record</th>
+                                <th style="padding:6px 8px; text-align:left; color:#495057;">Release</th>
+                                <th style="padding:6px 8px; text-align:left; color:#495057;">Order</th>
+                                <th style="padding:6px 8px; text-align:left; color:#495057;">Order Status</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rows}</tbody>
+                    </table>
+                </div>
+            </div>
+        `;
+
+        document.body.appendChild(overlay);
+
+        const close = () => overlay.remove();
+        overlay.addEventListener('click', function(e) {
+            if (e.target === overlay) close();
+        });
+        document.getElementById('discogs-automark-close').addEventListener('click', close);
+        document.addEventListener('keydown', function esc(e) {
+            if (e.key === 'Escape') {
+                document.removeEventListener('keydown', esc);
+                close();
+            }
+        });
+    }
+
+    // ----------------------------------------------------------------
+    // AUTO-MARK-SOLD LOGIC
+    // ----------------------------------------------------------------
+    //
+    // Walk every loaded order. For orders whose status is in
+    // AUTO_SOLD_STATUSES, for each item that has a pigstyle_id and is
+    // currently status_id === 2 (Active), POST to the existing
+    // mark-sold-on-discogs endpoint.
+    //
+    // Returns the list of items successfully marked, so the caller can
+    // show the popup.
+    //
+    async function autoMarkSoldForEligibleOrders() {
+        const eligibleOrders = discogsOrders.filter(o =>
+            AUTO_SOLD_STATUSES.has((o.status || '').trim())
+        );
+
+        if (eligibleOrders.length === 0) {
+            console.log('🟢 [discogs] No orders with Shipped / Payment Received — nothing to auto-mark.');
+            return [];
+        }
+
+        const marked = [];
+
+        for (const order of eligibleOrders) {
+            const orderId = orderIdOf(order);
+            const orderStatus = order.status || '';
+
+            // Some API responses include items inline; others require
+            // a per-order fetch. Handle both.
+            let items = Array.isArray(order.items) ? order.items : [];
+
+            if (items.length === 0 && orderId) {
+                try {
+                    const resp = await fetch(
+                        `${API_BASE}/api/discogs/orders/${encodeURIComponent(orderId)}`,
+                        { credentials: 'include', headers: getHeaders() }
+                    );
+                    const data = await resp.json();
+                    if (resp.ok && data.status === 'success' && data.order) {
+                        items = data.order.items || [];
+                    }
+                } catch (err) {
+                    console.warn(`[discogs] Could not fetch items for order ${orderId}:`, err);
+                }
+            }
+
+            for (const item of items) {
+                const pid = item.pigstyle_id;
+                if (pid == null) continue;
+
+                // Only mark items still Active. Anything already 3/4/5
+                // (Sold / Sold on Discogs / Sold Online) is left alone.
+                if (item.record_status_id !== 2) continue;
+
+                if (discogsMarkingIds.has(pid)) continue;
+                discogsMarkingIds.add(pid);
+
+                try {
+                    const resp = await fetch(`${API_BASE}/api/records/mark-sold-on-discogs`, {
+                        method: 'POST',
+                        credentials: 'include',
+                        headers: getHeaders(),
+                        body: JSON.stringify({ record_id: pid })
+                    });
+                    const text = await resp.text();
+                    let data;
+                    try { data = JSON.parse(text); } catch (_) { data = null; }
+
+                    if (!resp.ok || !data || data.status !== 'success') {
+                        throw new Error((data && data.error) || `HTTP ${resp.status} — ${text.slice(0, 200)}`);
+                    }
+
+                    marked.push({
+                        record_id: pid,
+                        label: itemReleaseLabel(item),
+                        order_id: orderId,
+                        order_status: orderStatus
+                    });
+
+                    // Keep the in-memory item in sync so the order
+                    // detail view shows the new badge immediately.
+                    item.record_status_id = 4;
+                } catch (err) {
+                    console.warn(`[discogs] Auto-mark failed for record #${pid} (order ${orderId}):`, err);
+                } finally {
+                    discogsMarkingIds.delete(pid);
+                }
+            }
+        }
+
+        return marked;
+    }
+
+    // ----------------------------------------------------------------
     // ORDERS LOAD / RENDER
     // ----------------------------------------------------------------
 
-    window.discogsLoadOrders = async function() {
+    function sortOrdersNewestFirst(orders) {
+        // Sort by order date descending. Fall back to original order
+        // when dates are missing/unparseable.
+        return orders.slice().sort((a, b) => {
+            const da = orderDateRaw(a);
+            const db = orderDateRaw(b);
+            const ta = da ? new Date(da).getTime() : NaN;
+            const tb = db ? new Date(db).getTime() : NaN;
+            if (isNaN(ta) && isNaN(tb)) return 0;
+            if (isNaN(ta)) return 1;
+            if (isNaN(tb)) return -1;
+            return tb - ta;
+        });
+    }
+
+    async function discogsLoadOrders() {
         console.log('📥 discogsLoadOrders() called');
 
         const table = document.getElementById('discogs-orders-table');
-        const btn = document.getElementById('discogs-load-orders-btn');
-
         if (!table) {
-            console.warn('⚠️ #discogs-orders-table not found — tile not in DOM yet');
+            console.warn('⚠️ #discogs-orders-table not found — tile not in DOM');
             return;
         }
 
-        table.innerHTML = '<div style="text-align:center;padding:20px;color:#999;">Loading orders...</div>';
-        if (btn) {
-            btn.disabled = true;
-            btn.textContent = '⏳ Loading...';
+        if (discogsLoadInFlight) {
+            console.log('⏳ discogsLoadOrders: already in flight — skipping');
+            return;
         }
+        discogsLoadInFlight = true;
+
+        table.innerHTML = '<div style="text-align:center;padding:20px;color:#999;">Loading orders...</div>';
         setLoadInfo('Fetching orders from Discogs...');
 
         try {
@@ -114,11 +366,34 @@
                 throw new Error(data.error || `HTTP ${resp.status}`);
             }
 
-            discogsOrders = data.orders || [];
-            renderDiscogsOrders();
+            // Newest first.
+            discogsOrders = sortOrdersNewestFirst(data.orders || []);
+            discogsLastLoadAt = Date.now();
 
+            renderDiscogsOrders();
             setLoadInfo(`✅ Loaded ${discogsOrders.length} order(s).`);
             showDiscogsOrdersStatus(`✅ Loaded ${discogsOrders.length} order(s).`, 'success');
+
+            // Auto-mark items on Shipped / Payment Received orders.
+            setLoadInfo('Checking for eligible items to auto-mark…');
+            let marked = [];
+            try {
+                marked = await autoMarkSoldForEligibleOrders();
+            } catch (err) {
+                console.error('[discogs] Auto-mark pass failed:', err);
+            }
+
+            if (marked.length > 0) {
+                setLoadInfo(`✅ Loaded ${discogsOrders.length} order(s) · auto-marked ${marked.length} record(s) sold.`);
+                showDiscogsOrdersStatus(
+                    `✅ Auto-marked ${marked.length} record(s) as Sold on Discogs.`,
+                    'success'
+                );
+                showAutoMarkedPopup(marked);
+            } else {
+                setLoadInfo(`✅ Loaded ${discogsOrders.length} order(s).`);
+            }
+
         } catch (err) {
             console.error('Failed to load Discogs orders:', err);
             if (table) {
@@ -127,16 +402,9 @@
             setLoadInfo(`❌ ${err.message}`);
             showDiscogsOrdersStatus(`❌ ${escapeHtml(err.message)}`, 'error');
         } finally {
-            if (btn) {
-                btn.disabled = false;
-                btn.textContent = '📥 Load Orders';
-            }
+            discogsLoadInFlight = false;
         }
-    };
-
-    window.discogsLoadOrdersClick = function() {
-        window.discogsLoadOrders();
-    };
+    }
 
     function renderDiscogsOrders() {
         const table = document.getElementById('discogs-orders-table');
@@ -147,21 +415,22 @@
         const dateTo = document.getElementById('discogs-orders-date-to')?.value || '';
         const search = (document.getElementById('discogs-orders-search')?.value || '').trim().toLowerCase();
 
-        let filtered = discogsOrders.slice();
+        // Start from a newest-first copy every render.
+        let filtered = sortOrdersNewestFirst(discogsOrders);
 
         if (statusFilter) {
             filtered = filtered.filter(o => (o.status || '') === statusFilter);
         }
         if (dateFrom) {
-            filtered = filtered.filter(o => (o.created || '').slice(0, 10) >= dateFrom);
+            filtered = filtered.filter(o => (orderDateRaw(o) || '').slice(0, 10) >= dateFrom);
         }
         if (dateTo) {
-            filtered = filtered.filter(o => (o.created || '').slice(0, 10) <= dateTo);
+            filtered = filtered.filter(o => (orderDateRaw(o) || '').slice(0, 10) <= dateTo);
         }
         if (search) {
             filtered = filtered.filter(o => {
-                const buyer = (o.buyer?.username || '').toLowerCase();
-                const name = (o.buyer?.name || '').toLowerCase();
+                const buyer = (o.buyer_username || (o.buyer && o.buyer.username) || '').toLowerCase();
+                const name = (o.buyer_name || (o.buyer && o.buyer.name) || '').toLowerCase();
                 return buyer.includes(search) || name.includes(search);
             });
         }
@@ -188,12 +457,12 @@
         `;
 
         for (const o of filtered) {
-            const buyer = o.buyer?.username || o.buyer?.name || '—';
-            const orderId = o.id || o.order_id || '';
+            const buyer = orderBuyer(o);
+            const orderId = orderIdOf(o);
             const status = o.status || '—';
-            const total = o.total?.value != null ? formatMoney(o.total.value) : '—';
+            const total = orderTotal(o);
             const items = (o.items || []).length;
-            const created = formatDate(o.created);
+            const created = orderDate(o);
 
             html += `
                 <tr style="border-bottom:1px solid #f0f0f0;">
@@ -221,7 +490,7 @@
     // ORDER DETAIL
     // ----------------------------------------------------------------
 
-    window.discogsViewOrder = async function(orderId) {
+    async function discogsViewOrder(orderId) {
         const section = document.getElementById('discogs-order-items-section');
         const itemsEl = document.getElementById('discogs-order-items');
         const summaryEl = document.getElementById('discogs-order-summary');
@@ -245,14 +514,40 @@
 
             const order = data.order || {};
             discogsCurrentOrderId = orderId;
-            discogsPendingLabelOrder = order;
 
             renderDiscogsOrderItems(order);
         } catch (err) {
             console.error('Failed to load order detail:', err);
             itemsEl.innerHTML = `<div style="text-align:center;padding:20px;color:#dc3545;">Failed to load order: ${escapeHtml(err.message)}</div>`;
         }
-    };
+    }
+
+    function markSoldButtonHtml(item) {
+        const pid = item.pigstyle_id;
+        const recStatus = item.record_status_id;
+
+        if (pid == null) {
+            return '<span style="color:#999; font-size:11px;">No PigStyle ID</span>';
+        }
+
+        if (recStatus === 3 || recStatus === 4 || recStatus === 5) {
+            return '<span style="color:#28a745; font-size:11px; font-weight:600;">✓ Sold</span>';
+        }
+
+        if (discogsMarkingIds.has(pid)) {
+            return `<button disabled
+                        style="padding:4px 10px; border-radius:12px; border:1px solid #ddd;
+                               background:#f8f9fa; color:#999; font-size:11px; font-weight:600; cursor:wait;">
+                        <i class="fas fa-spinner fa-spin"></i>
+                    </button>`;
+        }
+
+        return `<button data-discogs-mark-sold="${pid}"
+                    style="padding:4px 10px; border-radius:12px; border:1px solid #dc3545;
+                           background:#dc3545; color:white; font-size:11px; font-weight:700; cursor:pointer;">
+                    Mark Sold
+                </button>`;
+    }
 
     function renderDiscogsOrderItems(order) {
         const itemsEl = document.getElementById('discogs-order-items');
@@ -260,8 +555,8 @@
         if (!itemsEl) return;
 
         const items = order.items || [];
-        const buyer = order.buyer?.username || order.buyer?.name || '—';
-        const total = order.total?.value != null ? formatMoney(order.total.value) : '—';
+        const buyer = orderBuyer(order);
+        const total = orderTotal(order);
 
         if (summaryEl) {
             summaryEl.textContent = `${buyer} · ${items.length} item(s) · ${total}`;
@@ -281,21 +576,26 @@
                         <th style="padding:6px; text-align:right; color:#495057;">Price</th>
                         <th style="padding:6px; text-align:center; color:#495057;">PigStyle ID</th>
                         <th style="padding:6px; text-align:center; color:#495057;">Status</th>
+                        <th style="padding:6px; text-align:center; color:#495057;">Action</th>
                     </tr>
                 </thead>
                 <tbody>
         `;
 
         for (const item of items) {
-            const release = item.release?.description || item.title || '—';
-            const condition = item.condition || '—';
+            const release = itemReleaseLabel(item);
+            const condition = item.condition || item.media_condition || '—';
             const price = item.price != null ? formatMoney(item.price) : '—';
             const pigId = item.pigstyle_id != null ? item.pigstyle_id : '—';
             const recStatus = item.record_status_id;
 
             let statusBadge = '<span style="color:#999;">—</span>';
-            if (recStatus === 3 || recStatus === 4) {
+            if (recStatus === 3) {
                 statusBadge = '<span style="background:#e8f5e9; color:#1b5e20; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:600;">Sold</span>';
+            } else if (recStatus === 4) {
+                statusBadge = '<span style="background:#e8f5e9; color:#1b5e20; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:600;">Sold on Discogs</span>';
+            } else if (recStatus === 5) {
+                statusBadge = '<span style="background:#e8f5e9; color:#1b5e20; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:600;">Sold Online</span>';
             } else if (recStatus === 2) {
                 statusBadge = '<span style="background:#e3f2fd; color:#0d47a1; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:600;">Active</span>';
             } else if (recStatus != null) {
@@ -309,6 +609,7 @@
                     <td style="padding:6px; text-align:right; color:#0064d2; font-weight:600;">${price}</td>
                     <td style="padding:6px; text-align:center; color:#666;">${escapeHtml(String(pigId))}</td>
                     <td style="padding:6px; text-align:center;">${statusBadge}</td>
+                    <td style="padding:6px; text-align:center;">${markSoldButtonHtml(item)}</td>
                 </tr>
             `;
         }
@@ -317,299 +618,114 @@
         itemsEl.innerHTML = html;
     }
 
-    window.discogsShowAllOrders = function() {
+    function discogsShowAllOrders() {
         const section = document.getElementById('discogs-order-items-section');
         if (section) section.style.display = 'none';
         discogsCurrentOrderId = null;
-    };
+    }
 
-    window.discogsOrdersApplyFilters = function() {
+    function discogsOrdersApplyFilters() {
         renderDiscogsOrders();
-    };
+    }
 
     // ----------------------------------------------------------------
-    // BULK MARK PAID ORDERS SOLD — scrollable confirmation modal
+    // PER-ITEM MARK SOLD (manual button)
     // ----------------------------------------------------------------
 
-    let discogsMarkSoldItems = [];
+    async function discogsMarkItemSold(pigstyleId) {
+        const pid = parseInt(pigstyleId, 10);
+        if (!pid || discogsMarkingIds.has(pid)) return;
 
-    window.discogsBulkMarkPaidOrdersSold = function() {
-        discogsMarkSoldItems = [];
-        discogsOrders.forEach(order => {
-            if ((order.status || '') === 'Payment Received') {
-                (order.items || []).forEach(item => {
-                    // Only include records that are still Active (status_id 2).
-                    // The backend skips anything already sold (3/4) and reports
-                    // anything missing as not_found, so filtering here keeps the
-                    // preview honest about what will actually be marked.
-                    if (item.record_status_id !== 2) return;
+        discogsMarkingIds.add(pid);
 
-                    discogsMarkSoldItems.push({
-                        buyer: order.buyer?.username || order.buyer?.name || '—',
-                        release: item.release?.description || item.title || '—',
-                        condition: item.condition || '—',
-                        pigstyle_id: item.pigstyle_id,
-                    });
-                });
-            }
-        });
-
-        const modal = document.getElementById('discogs-marksold-modal');
-        const summaryEl = document.getElementById('discogs-marksold-summary');
-        const listEl = document.getElementById('discogs-marksold-list');
-
-        if (!modal || !summaryEl || !listEl) {
-            alert(`Found ${discogsMarkSoldItems.length} item(s) to mark as sold.`);
-            return;
-        }
-
-        if (discogsMarkSoldItems.length === 0) {
-            showDiscogsOrdersStatus(
-                '⚠️ No Active records found in Payment Received orders — everything is already sold or missing.',
-                'warning'
-            );
-            return;
-        }
-
-        summaryEl.innerHTML = `<strong>${discogsMarkSoldItems.length}</strong> item(s) will be marked as <strong>Sold</strong> on Discogs.`;
-
-        let html = '';
-        discogsMarkSoldItems.forEach(it => {
-            html += `
-                <div style="padding:6px 4px; border-bottom:1px solid #f0f0f0;">
-                    <div style="font-weight:600; color:#333;">${escapeHtml(it.release)}</div>
-                    <div style="color:#666; font-size:12px;">
-                        ${escapeHtml(it.buyer)} · ${escapeHtml(it.condition)} · PigStyle ID: ${escapeHtml(String(it.pigstyle_id ?? '—'))}
-                    </div>
-                </div>
-            `;
-        });
-        listEl.innerHTML = html;
-
-        modal.style.display = 'flex';
-    };
-
-    window.discogsCloseMarkSoldModal = function() {
-        const modal = document.getElementById('discogs-marksold-modal');
-        if (modal) modal.style.display = 'none';
-    };
-
-    window.discogsConfirmMarkSold = async function() {
-        const confirmBtn = document.getElementById('discogs-marksold-confirm');
-        if (confirmBtn) {
-            confirmBtn.disabled = true;
-            confirmBtn.textContent = '⏳ Marking...';
-        }
-
-        showDiscogsOrdersStatus('⏳ Marking paid orders as sold...', 'info');
-
-        let httpStatus = null;
-        let rawBody = null;
+        const orderId = discogsCurrentOrderId;
 
         try {
-            const resp = await fetch(`${API_BASE}/api/discogs/bulk-mark-paid-orders-sold`, {
+            const resp = await fetch(`${API_BASE}/api/records/mark-sold-on-discogs`, {
                 method: 'POST',
                 credentials: 'include',
-                headers: getHeaders()
+                headers: getHeaders(),
+                body: JSON.stringify({ record_id: pid })
             });
-            httpStatus = resp.status;
-
-            // Read raw text first — never lose the server's actual response
-            rawBody = await resp.text();
-
-            if (!resp.ok) {
-                throw new Error(`HTTP ${httpStatus} — body: ${rawBody || '<empty>'}`);
-            }
-
+            const text = await resp.text();
             let data;
-            try {
-                data = JSON.parse(rawBody);
-            } catch (parseErr) {
-                throw new Error(`Non-JSON response (HTTP ${httpStatus}) — body: ${rawBody || '<empty>'}`);
+            try { data = JSON.parse(text); } catch (_) { data = null; }
+
+            if (!resp.ok || !data || data.status !== 'success') {
+                throw new Error((data && data.error) || `HTTP ${resp.status} — ${text.slice(0, 200)}`);
             }
 
-            if (data.status !== 'success') {
-                throw new Error(
-                    `API returned status="${data.status}" — body: ${rawBody}`
-                );
-            }
-
-            // No || 0 fallbacks — if these are missing or non-numeric, fail loudly
-            if (typeof data.marked !== 'number') {
-                throw new Error(`API response missing numeric "marked" field — body: ${rawBody}`);
-            }
-
-            if (data.marked === 0) {
-                throw new Error(`API returned success but marked=0 — body: ${rawBody}`);
-            }
-
-            const skipped = data.skipped !== undefined ? data.skipped : null;
-            const notFound = data.not_found !== undefined ? data.not_found : null;
-
-            let msg = `✅ Marked ${data.marked} record(s) as sold.`;
-            if (skipped !== null) msg += ` Skipped ${skipped}.`;
-            if (notFound !== null) msg += ` Not found ${notFound}.`;
-            showDiscogsOrdersStatus(msg, 'success');
-
-            window.discogsCloseMarkSoldModal();
-            window.discogsLoadOrders();
+            showDiscogsOrdersStatus(`✅ Record #${pid} marked as sold on Discogs.`, 'success');
         } catch (err) {
-            console.error('❌ Bulk mark sold FAILED:', err);
-            console.error('   HTTP status:', httpStatus);
-            console.error('   Raw body:', rawBody);
-
-            showDiscogsOrdersStatus(
-                `❌ ${escapeHtml(err.message)}<br><small style="opacity:0.8;">See browser console for full details.</small>`,
-                'error'
-            );
-
-            // Re-throw so it appears as an unhandled exception in devtools
-            setTimeout(() => { throw err; }, 0);
-
-            if (confirmBtn) {
-                confirmBtn.disabled = false;
-                confirmBtn.textContent = 'Confirm & Mark Sold';
+            console.error(`Mark sold failed for record #${pid}:`, err);
+            showDiscogsOrdersStatus(`❌ Record #${pid}: ${escapeHtml(err.message)}`, 'error');
+        } finally {
+            discogsMarkingIds.delete(pid);
+            if (orderId) {
+                discogsViewOrder(orderId);
             }
         }
-    };
+    }
 
     // ----------------------------------------------------------------
-    // SHIPPING LABEL MODAL
-    // ----------------------------------------------------------------
-
-    window.discogsPrintShippingLabel = function() {
-        const modal = document.getElementById('discogs-shipping-modal');
-        if (!modal) return;
-
-        const order = discogsPendingLabelOrder;
-        if (!order) {
-            showDiscogsOrdersStatus('⚠️ Open an order before generating a shipping label.', 'warning');
-            return;
-        }
-
-        const orderIdEl = document.getElementById('discogs-label-order-id');
-        const buyerEl   = document.getElementById('discogs-label-buyer');
-        const itemsEl   = document.getElementById('discogs-label-items');
-
-        const orderId = order.id || order.order_id || discogsCurrentOrderId || '—';
-        const buyer = order.buyer?.username || order.buyer?.name || '—';
-        const items = (order.items || []).length;
-
-        if (orderIdEl) orderIdEl.textContent = orderId;
-        if (buyerEl) buyerEl.textContent = buyer;
-        if (itemsEl) itemsEl.textContent = `${items} item(s)`;
-
-        modal.style.display = 'flex';
-    };
-
-    window.discogsCloseShippingModal = function() {
-        const modal = document.getElementById('discogs-shipping-modal');
-        if (modal) modal.style.display = 'none';
-    };
-
-    window.discogsSelectLabelPosition = function(pos) {
-        discogsSelectedLabelPosition = pos;
-        ['LT', 'RT', 'LB', 'RB'].forEach(p => {
-            const btn = document.getElementById(`discogs-pos-${p}`);
-            if (!btn) return;
-            if (p === pos) {
-                btn.style.border = '2px solid #007bff';
-                btn.style.background = '#e7f3ff';
-            } else {
-                btn.style.border = '2px solid #ddd';
-                btn.style.background = 'white';
-            }
-        });
-    };
-
-    window.discogsPrintLabel = function() {
-        const fileInput = document.getElementById('discogs-label-pdf');
-        if (!fileInput || !fileInput.files || fileInput.files.length === 0) {
-            alert('Please upload a PDF label first.');
-            return;
-        }
-
-        alert(`Label position: ${discogsSelectedLabelPosition}\nFile: ${fileInput.files[0].name}\n\n(Print pipeline to be wired up server-side.)`);
-    };
-
-    // ----------------------------------------------------------------
-    // WIRING — event delegation, survives re-renders and load order
+    // WIRING (idempotent — safe to call on every tile mount)
     // ----------------------------------------------------------------
 
     function wireTile() {
-        if (document._discogsTileWired) return;
-        document._discogsTileWired = true;
+        if (!document._discogsTileWired) {
+            document._discogsTileWired = true;
 
-        document.addEventListener('click', function(e) {
-            // Load Orders
-            const loadBtn = e.target.closest('#discogs-load-orders-btn');
-            if (loadBtn) {
-                e.preventDefault();
-                console.log('📥 Load Orders button clicked');
-                window.discogsLoadOrders();
-                return;
-            }
-
-            // View order row button
-            const viewBtn = e.target.closest('[data-discogs-view]');
-            if (viewBtn) {
-                e.preventDefault();
-                const id = viewBtn.getAttribute('data-discogs-view');
-                if (id) window.discogsViewOrder(id);
-                return;
-            }
-
-            // Shipping modal backdrop
-            const shipModal = document.getElementById('discogs-shipping-modal');
-            if (shipModal && e.target === shipModal) {
-                window.discogsCloseShippingModal();
-            }
-
-            // Mark Sold modal backdrop
-            const markModal = document.getElementById('discogs-marksold-modal');
-            if (markModal && e.target === markModal) {
-                window.discogsCloseMarkSoldModal();
-            }
-        });
-
-        // Enter key in search box applies filters; Escape closes modals
-        document.addEventListener('keydown', function(e) {
-            if (e.key === 'Enter' && e.target && e.target.id === 'discogs-orders-search') {
-                e.preventDefault();
-                window.discogsOrdersApplyFilters();
-            }
-            if (e.key === 'Escape') {
-                const shipModal = document.getElementById('discogs-shipping-modal');
-                if (shipModal && shipModal.style.display === 'flex') {
-                    window.discogsCloseShippingModal();
+            document.addEventListener('click', function(e) {
+                const viewBtn = e.target.closest('[data-discogs-view]');
+                if (viewBtn) {
+                    e.preventDefault();
+                    const id = viewBtn.getAttribute('data-discogs-view');
+                    if (id) discogsViewOrder(id);
+                    return;
                 }
-                const markModal = document.getElementById('discogs-marksold-modal');
-                if (markModal && markModal.style.display === 'flex') {
-                    window.discogsCloseMarkSoldModal();
+
+                const markBtn = e.target.closest('[data-discogs-mark-sold]');
+                if (markBtn) {
+                    e.preventDefault();
+                    const pid = markBtn.getAttribute('data-discogs-mark-sold');
+                    if (pid) discogsMarkItemSold(pid);
+                    return;
                 }
-            }
-        });
+            });
+
+            document.addEventListener('keydown', function(e) {
+                if (e.key === 'Enter' && e.target && e.target.id === 'discogs-orders-search') {
+                    e.preventDefault();
+                    discogsOrdersApplyFilters();
+                }
+            });
+        }
     }
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', wireTile);
-    } else {
-        wireTile();
-    }
+    // Expose inline-handler names used by the tile HTML.
+    window.discogsShowAllOrders = discogsShowAllOrders;
+    window.discogsOrdersApplyFilters = discogsOrdersApplyFilters;
 
-    // app.js calls window.initDiscogsHub when the tile renders.
-    window.initDiscogsHub = function() {
-        console.log('📦 Discogs tile init');
-        wireTile();
-        // Do not auto-load; user clicks the button.
-    };
+    // ----------------------------------------------------------------
+    // SELF-INIT: listen for the pageChange event that app.js fires
+    // after the tile HTML has been injected.
+    // ----------------------------------------------------------------
 
-    // Alias so other code paths can call it too.
-    window.initDiscogsOrders = function() {
-        console.log('📦 Discogs Orders tile initialized (auto-load)');
+    document.addEventListener('pageChange', function(e) {
+        if (!e.detail || e.detail.page !== 'discogs-orders') return;
+
+        console.log('📦 Discogs Orders tile mounted — self-initializing');
         wireTile();
-        window.discogsLoadOrders();
-    };
+
+        const fresh = (Date.now() - discogsLastLoadAt) < DISCOGS_CACHE_MS;
+        if (!fresh || discogsOrders.length === 0) {
+            discogsLoadOrders();
+        } else {
+            console.log('📦 Using cached orders (' + discogsOrders.length + ')');
+            renderDiscogsOrders();
+            setLoadInfo(`✅ ${discogsOrders.length} order(s) (cached).`);
+        }
+    });
 
     console.log('✅ discogs-orders.js loaded');
 })();
