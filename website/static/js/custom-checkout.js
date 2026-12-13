@@ -1,19 +1,28 @@
 // ============================================================
 // CUSTOM CHECKOUT - Admin checkout with integrated payments
 // ADMIN ONLY - Restricted to admin/manager roles
-// RETURNS: direction decided by the RECORD's status_id.
-//   status_id 2       -> 'sale'
-//   status_id 3,4,5   -> 'return'
+// RETURNS: now user-driven via radio buttons.
+//   Active (Sell)  -> status_ids=2   -> added as 'sale'
+//   Sold (Return)  -> status_ids=3,4,5 -> added as 'return'
+// Direction is chosen by the user, not inferred from status_id.
 // Cart titles truncate at 75 chars so price/remove buttons
 // never fall off the right panel.
 // Cash-only refunds. Return-to-stock defaults true.
 // Backend: /api/returns/process + /api/returns/complete
+//
+// GIFT CARD FIX (UI-only):
+//   giftCardApplied is subtracted from the amount that
+//   is actually charged (POS amount_cents, order total, and
+//   displayed "Amount Due"). No backend changes required.
+//   NOTE: a fully gift-card-covered ($0) sale still cannot
+//   complete against /api/checkout/process; that needs a
+//   backend route. UI surfaces a clear message in that case.
 // ============================================================
 
 (function() {
     'use strict';
 
-    console.log('🚀 Custom Checkout module loaded (status-aware sale/return)');
+    console.log('🚀 Custom Checkout module loaded (status-aware, user-driven direction)');
 
     const API_BASE = window.location.hostname === 'localhost'
         ? 'http://localhost:5000'
@@ -77,6 +86,9 @@
     let recordSearchResults = [];
     let recordSearchTimeout = null;
     let recordSearchLoading = false;
+    // NEW: user-chosen search lane. 'active' -> status_ids=2 (sale)
+    //      'sold' -> status_ids=3,4,5 (return)
+    let recordSearchMode = 'active';
     let selectedPaymentMethod = 'cash';
     let posCheckoutId = null;
     let posPollInterval = null;
@@ -148,14 +160,18 @@
         const saleTotal = Math.max(0, saleGross - discTotal);
         const returnTotal = returnSub + returnTax;
         const netTotal = saleTotal - returnTotal;
-        return { saleSub, returnSub, saleTax, returnTax, discTotal, saleTotal, returnTotal, netTotal };
+
+        const netAfterGiftCard = netTotal > 0
+            ? Math.max(0, netTotal - giftCardApplied)
+            : netTotal;
+
+        return { saleSub, returnSub, saleTax, returnTax, discTotal, saleTotal, returnTotal, netTotal, netAfterGiftCard };
     }
 
-    function classifyRecord(record) {
-        if (!record) return 'sale';
-        const sid = Number(record.status_id);
-        if (sid === 3 || sid === 4 || sid === 5) return 'return';
-        return 'sale';
+    // Direction is now driven by the user's radio choice, not the record.
+    // Kept as a helper for callers that already have the mode.
+    function directionFromMode(mode) {
+        return mode === 'sold' ? 'return' : 'sale';
     }
 
     // ========== INIT ==========
@@ -184,6 +200,7 @@
         posInProgress = false; posCheckoutId = null; posPendingAmount = 0;
         posAwaitingManualComplete = false; isProcessingPayment = false;
         customItemMode = 'sale';
+        recordSearchMode = 'active';
 
         container.innerHTML = customCheckoutTemplate();
         loadStoreSettings().then(() => {
@@ -206,7 +223,7 @@
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
                     <div>
                         <h2 style="color:#333;margin:0;"><i class="fas fa-plus-circle" style="color:#17a2b8;"></i> Custom Checkout</h2>
-                        <p style="color:#666;margin:5px 0 0 0;">Status decides sale vs return — sold records come back as returns automatically.</p>
+                        <p style="color:#666;margin:5px 0 0 0;">Pick a search lane below — Active items are sold, Sold items are returned.</p>
                     </div>
                     <div style="display:flex;gap:8px;align-items:center;">
                         <span style="color:#666;font-size:13px;">👤 ${currentUserName}</span>
@@ -277,8 +294,20 @@
             <div style="background:white;border-radius:12px;padding:20px;border:2px solid #6f42c1;">
                 <h3 style="color:#6f42c1;margin:0 0 15px 0;"><i class="fas fa-search"></i> Find Records</h3>
                 <p style="color:#666;font-size:13px;margin:0 0 12px 0;">
-                    Search any record (active or sold). Sold records are added as <strong style="color:#dc3545;">returns</strong>.
+                    Choose a lane first. The search is scoped to that lane only.
                 </p>
+
+                <div style="display:flex;gap:8px;margin-bottom:12px;">
+                    <button onclick="switchRecordSearchMode('active')" id="rec-mode-active"
+                        style="flex:1;padding:10px;background:#28a745;color:white;border:2px solid #28a745;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;">
+                        <i class="fas fa-tag"></i> Active (Sell)
+                    </button>
+                    <button onclick="switchRecordSearchMode('sold')" id="rec-mode-sold"
+                        style="flex:1;padding:10px;background:#e9ecef;color:#333;border:2px solid #ddd;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;">
+                        <i class="fas fa-undo"></i> Sold (Return)
+                    </button>
+                </div>
+
                 <div style="display:flex;gap:8px;">
                     <input type="text" id="record-search-input" placeholder="Barcode, ID, artist, or title..." style="flex:1;padding:10px;border:2px solid #ddd;border-radius:8px;font-size:14px;box-sizing:border-box;">
                     <button onclick="searchRecords()" id="record-search-btn" style="padding:10px 20px;background:#6f42c1;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:600;"><i class="fas fa-search"></i></button>
@@ -355,9 +384,10 @@
         const returnItemsHtml = renderCartTable(returnItems);
         const isPureReturn = saleItems.length === 0 && returnItems.length > 0;
 
-        const netLabel = totals.netTotal > 0.01 ? 'Amount Due:' : (totals.netTotal < -0.01 ? 'Refund Owed:' : 'Net:');
-        const netColor = totals.netTotal > 0.01 ? '#28a745' : (totals.netTotal < -0.01 ? '#dc3545' : '#333');
-        const netAbs = Math.abs(totals.netTotal).toFixed(2);
+        const displayNet = totals.netAfterGiftCard;
+        const netLabel = displayNet > 0.01 ? 'Amount Due:' : (displayNet < -0.01 ? 'Refund Owed:' : 'Net:');
+        const netColor = displayNet > 0.01 ? '#28a745' : (displayNet < -0.01 ? '#dc3545' : '#333');
+        const netAbs = Math.abs(displayNet).toFixed(2);
 
         const showCash = selectedPaymentMethod === 'cash';
         const showCard = selectedPaymentMethod === 'card' && !isPureReturn;
@@ -437,7 +467,7 @@
                     <div style="border-bottom:1px solid #e9ecef;padding-bottom:8px;margin-bottom:8px;"></div>
                     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
                         <span style="font-weight:600;color:#333;font-size:16px;">${netLabel}</span>
-                        <span style="font-weight:bold;color:${netColor};font-size:20px;">${totals.netTotal < -0.01 ? '-' : ''}$${netAbs}</span>
+                        <span style="font-weight:bold;color:${netColor};font-size:20px;">${displayNet < -0.01 ? '-' : ''}$${netAbs}</span>
                     </div>
 
                     <div style="margin-bottom:12px;">
@@ -456,7 +486,7 @@
                         <i class="fas fa-money-bill-wave"></i> Pure return — cash refund only
                     </div>`}
 
-                    ${showCash && totals.netTotal > 0.01 ? `
+                    ${showCash && totals.netAfterGiftCard > 0.01 ? `
                     <div id="cash-payment-section" style="margin-bottom:12px;">
                         <label style="display:block;font-weight:600;color:#555;font-size:13px;margin-bottom:4px;">Cash Amount Received</label>
                         <input type="number" id="cash-amount" placeholder="0.00" step="0.01" min="0" style="width:100%;padding:10px;border:2px solid #ddd;border-radius:8px;font-size:16px;box-sizing:border-box;">
@@ -591,6 +621,36 @@
         }
     };
 
+    // NEW: switch the record-search lane. Clears stale results so the
+    // cashier can't misclick a row from the previous lane.
+    window.switchRecordSearchMode = function(mode) {
+        if (mode === recordSearchMode) return;
+        recordSearchMode = mode;
+
+        const activeBtn = document.getElementById('rec-mode-active');
+        const soldBtn = document.getElementById('rec-mode-sold');
+        if (mode === 'active') {
+            activeBtn.style.background = '#28a745';
+            activeBtn.style.color = 'white';
+            activeBtn.style.border = '2px solid #28a745';
+            soldBtn.style.background = '#e9ecef';
+            soldBtn.style.color = '#333';
+            soldBtn.style.border = '2px solid #ddd';
+        } else {
+            soldBtn.style.background = '#dc3545';
+            soldBtn.style.color = 'white';
+            soldBtn.style.border = '2px solid #dc3545';
+            activeBtn.style.background = '#e9ecef';
+            activeBtn.style.color = '#333';
+            activeBtn.style.border = '2px solid #ddd';
+        }
+
+        // Clear stale results & refocus so the lane switch is clean.
+        clearRecordSearch();
+        const input = document.getElementById('record-search-input');
+        if (input) input.focus();
+    };
+
     window.selectPaymentMethod = function(method) {
         selectedPaymentMethod = method;
         document.querySelectorAll('.payment-method-btn').forEach(btn => {
@@ -621,9 +681,9 @@
         const input = document.getElementById('cash-amount');
         if (!changeDisplay) return;
         const totals = computeTotals();
-        const remaining = Math.max(0, totals.netTotal - giftCardApplied - cashReceived);
+        const remaining = Math.max(0, totals.netAfterGiftCard - cashReceived);
         const cashAmount = parseFloat(input?.value) || 0;
-        if (totals.netTotal <= 0) { changeDisplay.textContent = ''; return; }
+        if (totals.netAfterGiftCard <= 0) { changeDisplay.textContent = ''; return; }
         if (cashAmount > 0) {
             if (cashAmount >= remaining) {
                 changeDisplay.textContent = `💵 Change: $${(cashAmount - remaining).toFixed(2)}`;
@@ -780,6 +840,9 @@
         document.addEventListener('cartUpdated', () => { renderCheckoutPanel(); });
     }
 
+    // Search is now scoped to the chosen lane:
+    //   active -> status_ids=2 (sellable)
+    //   sold   -> status_ids=3,4,5 (returnable)
     window.searchRecords = async function() {
         const input = document.getElementById('record-search-input');
         const query = input?.value?.trim();
@@ -795,7 +858,8 @@
         resultsContainer.innerHTML = '';
         if (countEl) countEl.textContent = '';
 
-        const url = `${API_BASE}/records?search=${encodeURIComponent(query)}&status_ids=2,3,4,5&limit=50`;
+        const statusIds = recordSearchMode === 'active' ? '2' : '3,4,5';
+        const url = `${API_BASE}/records?search=${encodeURIComponent(query)}&status_ids=${statusIds}&limit=50`;
 
         try {
             const response = await fetch(url, {
@@ -817,7 +881,8 @@
                         if (checkDuplicateInCart(record)) {
                             showToast(`⚠️ "${record.artist} - ${record.title}" is already in the cart.`, 'warning');
                         } else {
-                            addRecordToCart(record.id);
+                            // Direction comes from the chosen lane, not the record.
+                            addRecordToCart(record.id, directionFromMode(recordSearchMode));
                             setTimeout(() => clearRecordSearch(), 500);
                         }
                     } else {
@@ -852,9 +917,15 @@
         const container = document.getElementById('record-search-results');
         if (!container) return;
         if (!records || records.length === 0) {
-            container.innerHTML = `<div style="color:#999;text-align:center;padding:20px;font-size:13px;">No records found</div>`;
+            container.innerHTML = `<div style="color:#999;text-align:center;padding:20px;font-size:13px;">No records found in this lane</div>`;
             return;
         }
+
+        const laneDirection = directionFromMode(recordSearchMode);
+        const isReturnLane = laneDirection === 'return';
+        const buttonLabel = isReturnLane ? 'Return' : 'Add';
+        const buttonColor = isReturnLane ? '#dc3545' : '#28a745';
+        const priceColor = isReturnLane ? '#dc3545' : '#28a745';
 
         let html = '';
         records.forEach((record, index) => {
@@ -863,10 +934,8 @@
             const status = record.status_name || 'Unknown';
             const inCart = checkDuplicateInCart(record);
             const dateSold = record.date_sold || '';
-            const direction = classifyRecord(record);
-            const isReturn = direction === 'return';
 
-            const statusBadge = isReturn
+            const statusBadge = isReturnLane
                 ? `<span style="background:#dc3545;color:white;font-size:10px;padding:2px 6px;border-radius:4px;font-weight:700;text-transform:uppercase;">${status}</span>`
                 : '';
 
@@ -887,11 +956,11 @@
                         </div>
                     </div>
                     <div style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
-                        <span style="font-weight:bold;color:${isReturn ? '#dc3545' : '#28a745'};font-size:14px;">${price}</span>
+                        <span style="font-weight:bold;color:${priceColor};font-size:14px;">${price}</span>
                         ${inCart
                             ? `<span style="color:#ff6b6b;font-size:12px;font-weight:600;">In cart</span>`
-                            : `<button onclick="addRecordToCart(${record.id})" style="padding:4px 12px;background:${isReturn ? '#dc3545' : '#28a745'};color:white;border:none;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap;">
-                                  <i class="fas fa-cart-plus"></i> ${isReturn ? 'Return' : 'Add'}
+                            : `<button onclick="addRecordToCart(${record.id}, '${laneDirection}')" style="padding:4px 12px;background:${buttonColor};color:white;border:none;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap;">
+                                  <i class="fas fa-cart-plus"></i> ${buttonLabel}
                                </button>`
                         }
                     </div>
@@ -913,7 +982,9 @@
         recordSearchResults = [];
     };
 
-    window.addRecordToCart = function(recordId, quantity = 1) {
+    // Direction is passed in explicitly by the caller (from the chosen lane).
+    // Falls back to the current lane mode if omitted.
+    window.addRecordToCart = function(recordId, direction) {
         if (!isAdmin()) { showToast('🔒 Admin access required.', 'error'); return; }
         const record = recordSearchResults.find(r => r.id === recordId);
         if (!record) { showToast('⚠️ Record not found in search results.', 'warning'); return; }
@@ -926,31 +997,29 @@
             showToast(`⚠️ "${record.artist} - ${record.title}" is already in the cart.`, 'warning'); return;
         }
 
-        const direction = classifyRecord(record);
-        const isReturn = direction === 'return';
+        const dir = direction || directionFromMode(recordSearchMode);
+        const isReturn = dir === 'return';
 
-        for (let i = 0; i < quantity; i++) {
-            const item = {
-                id: record.id + '_' + Date.now() + '_' + i,
-                type: 'record',
-                title: record.title || 'Unknown Title',
-                artist: record.artist || 'Unknown Artist',
-                price: price,
-                quantity: 1,
-                condition: record.sleeve_condition_name || record.condition || 'Unknown',
-                barcode: record.barcode || '',
-                catalog_number: record.catalog_number || '',
-                original_id: record.id,
-                direction: direction,
-                return_to_stock: isReturn ? returnToStockDefault : undefined
-            };
-            window.cart.addItem(item);
-        }
-        const total = price * quantity;
+        const item = {
+            id: record.id + '_' + Date.now(),
+            type: 'record',
+            title: record.title || 'Unknown Title',
+            artist: record.artist || 'Unknown Artist',
+            price: price,
+            quantity: 1,
+            condition: record.sleeve_condition_name || record.condition || 'Unknown',
+            barcode: record.barcode || '',
+            catalog_number: record.catalog_number || '',
+            original_id: record.id,
+            direction: dir,
+            return_to_stock: isReturn ? returnToStockDefault : undefined
+        };
+        window.cart.addItem(item);
+
         showToast(
             isReturn
-                ? `↩️ Added return: ${quantity}x "${record.artist} - ${record.title}" (-$${total.toFixed(2)})`
-                : `✅ Added ${quantity}x "${record.artist} - ${record.title}" ($${total.toFixed(2)})`,
+                ? `↩️ Added return: "${record.artist} - ${record.title}" (-$${price.toFixed(2)})`
+                : `✅ Added "${record.artist} - ${record.title}" ($${price.toFixed(2)})`,
             isReturn ? 'warning' : 'success'
         );
         renderCheckoutPanel();
@@ -1139,7 +1208,8 @@
     window.sendToPos = async function() {
         if (posInProgress) { showToast('⏳ POS request already in progress...', 'warning'); return; }
         const totals = computeTotals();
-        if (totals.netTotal <= 0) { showToast('Nothing to send to POS (net is 0 or refund).', 'warning'); return; }
+        const posAmount = Math.max(0, totals.netTotal - giftCardApplied);
+        if (posAmount <= 0) { showToast('Nothing to send to POS (gift card covers balance).', 'warning'); return; }
         const available = await checkSquareAvailability();
         if (!available || !availableTerminals || availableTerminals.length === 0) {
             showToast('No POS terminals available.', 'error'); return;
@@ -1153,7 +1223,7 @@
         const titles = saleItems.map(i => i.title || 'Item');
 
         const payload = {
-            amount_cents: Math.round(totals.netTotal * 100),
+            amount_cents: Math.round(posAmount * 100),
             record_ids: recordIds.length > 0 ? recordIds : ['1'],
             record_titles: titles.length > 0 ? titles : ['Item'],
             reference_id: 'pos_' + Date.now(),
@@ -1161,7 +1231,7 @@
         };
 
         posInProgress = true;
-        posPendingAmount = totals.netTotal;
+        posPendingAmount = posAmount;
         posAwaitingManualComplete = false;
         const sendBtn = document.getElementById('send-to-pos-btn');
         if (sendBtn) { sendBtn.disabled = true; sendBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Sending...'; }
@@ -1233,12 +1303,12 @@
             showPaymentError('Cart is empty. Add items before checking out.'); return;
         }
 
-        if (selectedPaymentMethod === 'cash' && totals.netTotal > 0.01) {
+        if (selectedPaymentMethod === 'cash' && totals.netAfterGiftCard > 0.01) {
             const cashInput = document.getElementById('cash-amount');
             const typedCash = parseFloat(cashInput?.value) || 0;
             if (typedCash > 0) {
                 paymentEntries = paymentEntries.filter(e => e.method !== 'Cash');
-                const stillOwed = Math.max(0, totals.netTotal - giftCardApplied);
+                const stillOwed = Math.max(0, totals.netAfterGiftCard - cashReceived);
                 cashReceived = Math.min(typedCash, stillOwed);
                 paymentEntries.push({ method: 'Cash', amount: cashReceived });
             }
@@ -1268,12 +1338,26 @@
         const totals = computeTotals();
 
         let entries = paymentEntries.length > 0 ? [...paymentEntries] : [];
+        if (giftCardApplied > 0) {
+            entries.push({ method: 'Gift Card', amount: giftCardApplied });
+        }
+
         const entriesSum = entries.reduce((s, e) => s + (e.amount || 0), 0);
-        const totalCovered = entriesSum + giftCardApplied;
-        const shortfall = Math.round((totals.saleTotal - totalCovered) * 100) / 100;
+        const shortfall = Math.round((totals.saleTotal - entriesSum) * 100) / 100;
         if (Math.abs(shortfall) > 0.01 && shortfall > 0) {
             const methodLabel = { cash: 'Cash', card: 'Card (Square)', pos: 'POS Terminal (forced)' }[selectedPaymentMethod] || 'Other';
             entries.push({ method: methodLabel, amount: shortfall });
+        }
+
+        const amountDue = Math.max(0, totals.saleTotal - giftCardApplied);
+
+        if (amountDue <= 0.01) {
+            // UI-only limitation: /api/checkout/process rejects $0 totals.
+            // Surface a clear message instead of the cryptic backend error.
+            showPaymentError('This order is fully covered by the gift card. The server does not yet support $0 checkouts — please ring this up as a $0.01 cash sale or contact support.');
+            isProcessingPayment = false;
+            if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-check-circle"></i> Complete Payment'; btn.style.opacity = '1'; }
+            return;
         }
 
         if (statusEl) {
@@ -1287,15 +1371,13 @@
 
         try {
             const recordIds = saleItems.filter(i => i.type === 'record' && i.original_id).map(i => i.original_id);
-            const notesEntries = [...entries];
-            if (giftCardApplied > 0) notesEntries.unshift({ method: 'Gift Card', amount: giftCardApplied });
-            const notesString = `Admin checkout - ${currentUserName} - Payment entries: ${notesEntries.map(e => `${e.method}: $${e.amount.toFixed(2)}`).join(', ')}`;
+            const notesString = `Admin checkout - ${currentUserName} - Payment entries: ${entries.map(e => `${e.method}: $${e.amount.toFixed(2)}`).join(', ')}`;
 
             const orderData = {
                 items: window.cart.getCheckoutPayload().filter(i => (i.direction || 'sale') === 'sale'),
                 subtotal: totals.saleSub,
                 tax: totals.saleTax,
-                total: totals.saleTotal,
+                total: amountDue,
                 shipping: { method: 'pickup', amount: 0 },
                 customer_name: currentUserName + ' (Admin)',
                 customer_email: '',
@@ -1314,7 +1396,7 @@
             if (result.success) {
                 lastOrderId = result.orderId;
                 try {
-                    const receiptText = buildReceiptText(saleItems, [], entries, totals.saleTotal, result.orderId);
+                    const receiptText = buildReceiptText(saleItems, [], entries, amountDue, result.orderId);
                     const filename = buildReceiptFilename();
                     downloadReceipt(receiptText, filename);
                 } catch (receiptErr) {
@@ -1384,7 +1466,8 @@
                 discount_percent: discountPercent,
                 discount_amount: discountAmount,
                 sale_tax: totals.saleTax,
-                return_tax: totals.returnTax
+                return_tax: totals.returnTax,
+                gift_card_applied: giftCardApplied
             };
 
             const processRes = await fetch(`${API_BASE}/api/returns/process`, {
@@ -1412,7 +1495,10 @@
             }
 
             try {
-                const receiptText = buildReceiptText(saleItems, returnItems, paymentEntries, totals.netTotal, completeData.order_id || completeData.return_id);
+                const receiptNet = totals.netTotal > 0
+                    ? Math.max(0, totals.netTotal - giftCardApplied)
+                    : totals.netTotal;
+                const receiptText = buildReceiptText(saleItems, returnItems, paymentEntries, receiptNet, completeData.order_id || completeData.return_id);
                 const filename = buildReceiptFilename();
                 downloadReceipt(receiptText, filename);
             } catch (receiptErr) {
@@ -1524,6 +1610,10 @@
             r += `Return Subtotal:${' '.repeat(13)}-$${returnSub.toFixed(2)}\n`;
             if (returnTax > 0) r += `Return Tax:${' '.repeat(18)}-$${returnTax.toFixed(2)}\n`;
             r += `Return Total:${' '.repeat(16)}-$${returnTotal.toFixed(2)}\n\n`;
+        }
+
+        if (giftCardApplied > 0) {
+            r += `Gift Card Applied:${' '.repeat(10)}-$${giftCardApplied.toFixed(2)}\n\n`;
         }
 
         r += '====================================\n';
@@ -1741,5 +1831,5 @@
     document.addEventListener('cartUpdated', () => { renderCheckoutPanel(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) renderCheckoutPanel(); });
 
-    console.log('✅ Custom Checkout module initialized (status-aware, truncated cart titles, journal_entries_simple)');
+    console.log('✅ Custom Checkout module initialized (user-driven return lane, truncated cart titles)');
 })();
