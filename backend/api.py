@@ -825,6 +825,9 @@ def create_discogs_listing_single():
 
     Location display string and location_index are appended to the
     Discogs listing comments as "[PIGSTYLE ID: N] | Location: <loc> | idx:<n>".
+
+    On success, the Discogs listing_id is persisted to
+    records.discogs_listing_id so the listing can be edited or deleted later.
     """
     try:
         data = request.json
@@ -857,24 +860,37 @@ def create_discogs_listing_single():
         conn = get_db()
         cursor = conn.cursor()
         cursor.execute(
-            'SELECT id, discogs_release_id, consignor_id FROM records WHERE id = ?',
+            'SELECT id, discogs_release_id, discogs_listing_id, consignor_id '
+            'FROM records WHERE id = ?',
             (record['id'],)
         )
         db_record = cursor.fetchone()
-        conn.close()
 
         if not db_record:
+            conn.close()
             return jsonify({'success': False, 'error': f'Record #{record["id"]} not found'}), 404
 
         # --- Feature 3: consignor gate ---
         if db_record['consignor_id'] is not None:
+            conn.close()
             return jsonify({
                 'success': False,
                 'error': f'Record #{record["id"]} is consigned and cannot be posted to Discogs.'
             }), 400
 
+        # --- Already-listed gate (prevents duplicate Discogs listings) ---
+        if db_record['discogs_listing_id'] is not None:
+            existing_id = db_record['discogs_listing_id']
+            conn.close()
+            return jsonify({
+                'success': False,
+                'error': f'Record #{record["id"]} already has Discogs listing '
+                         f'#{existing_id}. Edit or delete it first.'
+            }), 409
+
         release_id = db_record['discogs_release_id']
         if not release_id:
+            conn.close()
             return jsonify({
                 'success': False,
                 'error': f'Record #{record["id"]} has no discogs_release_id. '
@@ -925,6 +941,32 @@ def create_discogs_listing_single():
             listing_id = listing_result.get('listing_id')
             discogs_url = f"https://www.discogs.com/sell/item/{listing_id}"
 
+            # --- Persist the listing_id so the listing can be managed later ---
+            try:
+                cursor.execute(
+                    'UPDATE records SET discogs_listing_id = ? WHERE id = ?',
+                    (listing_id, record['id'])
+                )
+                conn.commit()
+            except Exception as db_err:
+                app.logger.error(
+                    f"Discogs listing {listing_id} created for record #{record['id']} "
+                    f"but DB update failed: {db_err}"
+                )
+                conn.rollback()
+                conn.close()
+                # The Discogs listing exists — surface that so it can be
+                # reconciled manually rather than silently orphaned.
+                return jsonify({
+                    'success': False,
+                    'error': f'Discogs listing #{listing_id} was created but could not be '
+                             f'saved locally: {db_err}. Reconcile record #{record["id"]} manually.',
+                    'listing_id': listing_id,
+                    'listing_url': discogs_url
+                }), 500
+
+            conn.close()
+
             return jsonify({
                 'success': True,
                 'listing_id': listing_id,
@@ -934,6 +976,7 @@ def create_discogs_listing_single():
                 'record_id': record['id']
             })
         else:
+            conn.close()
             error_text = listing_response.text[:500]
             return jsonify({
                 'success': False,
