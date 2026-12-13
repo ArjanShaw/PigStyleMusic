@@ -17,6 +17,14 @@
 //   NOTE: a fully gift-card-covered ($0) sale still cannot
 //   complete against /api/checkout/process; that needs a
 //   backend route. UI surfaces a clear message in that case.
+//
+// DISCOGS CLEANUP (UI):
+//   After a sale completes, both /api/order/complete and
+//   /api/returns/complete return a `discogs_cleanup` block:
+//     { checked, deleted, failed, skipped, results:[...] }
+//   The UI renders a "Discogs Status" box inside the cart
+//   panel showing per-record outcome. Failures are warnings,
+//   never errors — the sale is already durable.
 // ============================================================
 
 (function() {
@@ -86,8 +94,6 @@
     let recordSearchResults = [];
     let recordSearchTimeout = null;
     let recordSearchLoading = false;
-    // NEW: user-chosen search lane. 'active' -> status_ids=2 (sale)
-    //      'sold' -> status_ids=3,4,5 (return)
     let recordSearchMode = 'active';
     let selectedPaymentMethod = 'cash';
     let posCheckoutId = null;
@@ -104,6 +110,10 @@
     let isPaymentComplete = false;
     let isProcessingPayment = false;
     let lastOrderId = null;
+
+    // NEW: result of the Discogs cleanup returned by the last
+    // completed sale/return. Rendered as a status box in the cart.
+    let lastDiscogsCleanup = null;
 
     let customItemMode = 'sale';
     let returnToStockDefault = true;
@@ -168,8 +178,6 @@
         return { saleSub, returnSub, saleTax, returnTax, discTotal, saleTotal, returnTotal, netTotal, netAfterGiftCard };
     }
 
-    // Direction is now driven by the user's radio choice, not the record.
-    // Kept as a helper for callers that already have the mode.
     function directionFromMode(mode) {
         return mode === 'sold' ? 'return' : 'sale';
     }
@@ -201,6 +209,7 @@
         posAwaitingManualComplete = false; isProcessingPayment = false;
         customItemMode = 'sale';
         recordSearchMode = 'active';
+        lastDiscogsCleanup = null;
 
         container.innerHTML = customCheckoutTemplate();
         loadStoreSettings().then(() => {
@@ -365,18 +374,100 @@
         `;
     }
 
+    // NEW: Discogs Status box. Shows, per record, whether it had a
+    // discogs_listing_id and whether the listing was deleted.
+    function renderDiscogsStatusBox() {
+        if (!lastDiscogsCleanup) return '';
+        const c = lastDiscogsCleanup;
+        const results = c.results || [];
+        if (!results.length) return '';
+
+        const anyFailed = c.failed > 0;
+        const headerBg = anyFailed ? '#fff3cd' : '#e8f5e9';
+        const headerColor = anyFailed ? '#856404' : '#1b5e20';
+        const headerIcon = anyFailed ? '⚠️' : '✅';
+        const headerText = anyFailed
+            ? `Discogs listing cleanup — ${c.failed} failed`
+            : `Discogs listing cleanup complete`;
+
+        const summaryBits = [];
+        if (c.deleted > 0) summaryBits.push(`${c.deleted} deleted`);
+        if (c.failed > 0) summaryBits.push(`${c.failed} failed`);
+        if (c.skipped > 0) summaryBits.push(`${c.skipped} not listed`);
+        const summary = summaryBits.join(' · ');
+
+        const rows = results.map(r => {
+            let icon, label, color, note;
+            if (r.status === 'deleted') {
+                icon = '✅'; label = 'Deleted from Discogs'; color = '#28a745';
+                note = r.listing_id ? `listing #${r.listing_id}` : '';
+            } else if (r.status === 'failed') {
+                icon = '❌'; label = 'Failed to delete'; color = '#dc3545';
+                note = r.error || '';
+            } else if (r.status === 'skipped') {
+                if (r.had_listing === false && !r.listing_id) {
+                    icon = '➖'; label = 'No Discogs listing'; color = '#999';
+                    note = '';
+                } else {
+                    icon = '⚠️'; label = 'Skipped'; color = '#856404';
+                    note = r.error || '';
+                }
+            } else {
+                icon = '•'; label = r.status; color = '#666';
+                note = r.error || '';
+            }
+            return `
+                <div style="display:flex;align-items:flex-start;gap:8px;padding:4px 0;border-bottom:1px dashed #eee;font-size:12px;">
+                    <span style="flex-shrink:0;">${icon}</span>
+                    <div style="flex:1;min-width:0;">
+                        <div style="color:${color};font-weight:600;">${label} <span style="color:#888;font-weight:400;">(record #${r.record_id})</span></div>
+                        ${note ? `<div style="color:#888;font-size:11px;word-break:break-word;">${note}</div>` : ''}
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        return `
+            <div style="margin-top:12px;border:1px solid ${anyFailed ? '#ffeeba' : '#c3e6cb'};border-radius:8px;overflow:hidden;">
+                <div style="background:${headerBg};color:${headerColor};padding:8px 12px;font-weight:700;font-size:13px;display:flex;justify-content:space-between;align-items:center;">
+                    <span>${headerIcon} ${headerText}</span>
+                    <span style="font-weight:500;font-size:11px;">${summary}</span>
+                </div>
+                <div style="background:white;padding:6px 12px;max-height:180px;overflow-y:auto;">
+                    ${rows}
+                </div>
+            </div>
+        `;
+    }
+
     function checkoutPanelTemplate() {
         const totals = computeTotals();
         const saleItems = getSaleItems();
         const returnItems = getReturnItems();
         const hasAny = saleItems.length > 0 || returnItems.length > 0;
 
-        if (!hasAny) {
+        if (!hasAny && !lastDiscogsCleanup) {
             return `
                 <div style="background:#f8f9fa;border-radius:12px;padding:40px;text-align:center;border:1px solid #e9ecef;">
                     <div style="font-size:48px;margin-bottom:16px;">🛒</div>
                     <h3 style="color:#333;margin:0 0 8px 0;">Cart is Empty</h3>
                     <p style="color:#666;">Add sale or return items from the left panel.</p>
+                </div>`;
+        }
+
+        if (!hasAny && lastDiscogsCleanup) {
+            // Sale just completed: show the Discogs status box + a reset button.
+            return `
+                <div style="background:white;border-radius:12px;border:2px solid #28a745;overflow:hidden;">
+                    <div style="background:#28a745;color:white;padding:12px 20px;">
+                        <span style="font-weight:600;font-size:15px;"><i class="fas fa-check-circle"></i> Sale Complete</span>
+                    </div>
+                    <div style="padding:16px 20px;">
+                        ${renderDiscogsStatusBox()}
+                        <button onclick="dismissDiscogsStatus()" style="margin-top:12px;width:100%;padding:10px;background:#6c757d;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;">
+                            <i class="fas fa-times"></i> Dismiss
+                        </button>
+                    </div>
                 </div>`;
         }
 
@@ -542,6 +633,8 @@
                         <i class="fas fa-spinner fa-spin"></i> <span id="payment-status-text">Processing...</span>
                     </div>
 
+                    ${renderDiscogsStatusBox()}
+
                     <div style="margin-top:10px;">
                         <button onclick="clearCart()" style="width:100%;padding:8px 16px;background:#dc3545;color:white;border:none;border-radius:6px;cursor:pointer;font-weight:600;">
                             <i class="fas fa-trash"></i> Clear Cart
@@ -604,6 +697,11 @@
         return html;
     }
 
+    window.dismissDiscogsStatus = function() {
+        lastDiscogsCleanup = null;
+        renderCheckoutPanel();
+    };
+
     window.switchCustomMode = function(mode) {
         customItemMode = mode;
         const saleTab = document.getElementById('custom-tab-sale');
@@ -621,8 +719,6 @@
         }
     };
 
-    // NEW: switch the record-search lane. Clears stale results so the
-    // cashier can't misclick a row from the previous lane.
     window.switchRecordSearchMode = function(mode) {
         if (mode === recordSearchMode) return;
         recordSearchMode = mode;
@@ -645,7 +741,6 @@
             activeBtn.style.border = '2px solid #ddd';
         }
 
-        // Clear stale results & refocus so the lane switch is clean.
         clearRecordSearch();
         const input = document.getElementById('record-search-input');
         if (input) input.focus();
@@ -840,9 +935,6 @@
         document.addEventListener('cartUpdated', () => { renderCheckoutPanel(); });
     }
 
-    // Search is now scoped to the chosen lane:
-    //   active -> status_ids=2 (sellable)
-    //   sold   -> status_ids=3,4,5 (returnable)
     window.searchRecords = async function() {
         const input = document.getElementById('record-search-input');
         const query = input?.value?.trim();
@@ -881,7 +973,6 @@
                         if (checkDuplicateInCart(record)) {
                             showToast(`⚠️ "${record.artist} - ${record.title}" is already in the cart.`, 'warning');
                         } else {
-                            // Direction comes from the chosen lane, not the record.
                             addRecordToCart(record.id, directionFromMode(recordSearchMode));
                             setTimeout(() => clearRecordSearch(), 500);
                         }
@@ -982,8 +1073,6 @@
         recordSearchResults = [];
     };
 
-    // Direction is passed in explicitly by the caller (from the chosen lane).
-    // Falls back to the current lane mode if omitted.
     window.addRecordToCart = function(recordId, direction) {
         if (!isAdmin()) { showToast('🔒 Admin access required.', 'error'); return; }
         const record = recordSearchResults.find(r => r.id === recordId);
@@ -1114,6 +1203,7 @@
                 discountAmount = 0;
                 posPendingAmount = 0;
                 posAwaitingManualComplete = false;
+                lastDiscogsCleanup = null;
                 renderCheckoutPanel();
             }
         }
@@ -1295,6 +1385,9 @@
     window.executePayment = async function() {
         if (isProcessingPayment) { showToast('⏳ Payment already in progress...', 'warning'); return; }
 
+        // Clear stale Discogs box from a previous sale before starting a new attempt.
+        lastDiscogsCleanup = null;
+
         const saleItems = getSaleItems();
         const returnItems = getReturnItems();
         const totals = computeTotals();
@@ -1352,8 +1445,6 @@
         const amountDue = Math.max(0, totals.saleTotal - giftCardApplied);
 
         if (amountDue <= 0.01) {
-            // UI-only limitation: /api/checkout/process rejects $0 totals.
-            // Surface a clear message instead of the cryptic backend error.
             showPaymentError('This order is fully covered by the gift card. The server does not yet support $0 checkouts — please ring this up as a $0.01 cash sale or contact support.');
             isProcessingPayment = false;
             if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-check-circle"></i> Complete Payment'; btn.style.opacity = '1'; }
@@ -1395,6 +1486,8 @@
             const result = await submitOrder(orderData);
             if (result.success) {
                 lastOrderId = result.orderId;
+                lastDiscogsCleanup = result.discogs_cleanup || null;
+
                 try {
                     const receiptText = buildReceiptText(saleItems, [], entries, amountDue, result.orderId);
                     const filename = buildReceiptFilename();
@@ -1415,7 +1508,14 @@
                     statusEl.style.border = '1px solid #c3e6cb';
                     if (statusText) statusText.textContent = '✅ Payment successful! Order complete.';
                 }
-                showToast('🎉 Payment successful! Receipt downloaded.', 'success');
+                if (lastDiscogsCleanup && lastDiscogsCleanup.failed > 0) {
+                    showToast(
+                        `⚠️ Sale saved, but ${lastDiscogsCleanup.failed} Discogs listing(s) could not be deleted.`,
+                        'warning'
+                    );
+                } else {
+                    showToast('🎉 Payment successful! Receipt downloaded.', 'success');
+                }
             }
         } catch (err) {
             console.error('Payment error:', err);
@@ -1494,6 +1594,8 @@
                 throw new Error(completeData.error || `Complete failed (HTTP ${completeRes.status})`);
             }
 
+            lastDiscogsCleanup = completeData.discogs_cleanup || null;
+
             try {
                 const receiptNet = totals.netTotal > 0
                     ? Math.max(0, totals.netTotal - giftCardApplied)
@@ -1521,12 +1623,19 @@
                     ? `✅ Return complete. Refunded $${completeData.refunded_amount.toFixed(2)}.`
                     : `✅ Transaction complete.`;
             }
-            showToast(
-                completeData.refunded
-                    ? `↩️ Return complete. Refunded $${completeData.refunded_amount.toFixed(2)} in cash.`
-                    : `🎉 Transaction complete!`,
-                'success'
-            );
+            if (lastDiscogsCleanup && lastDiscogsCleanup.failed > 0) {
+                showToast(
+                    `⚠️ Transaction saved, but ${lastDiscogsCleanup.failed} Discogs listing(s) could not be deleted.`,
+                    'warning'
+                );
+            } else {
+                showToast(
+                    completeData.refunded
+                        ? `↩️ Return complete. Refunded $${completeData.refunded_amount.toFixed(2)} in cash.`
+                        : `🎉 Transaction complete!`,
+                    'success'
+                );
+            }
         } catch (err) {
             console.error('Return error:', err);
             showPaymentError(err.message || 'Return failed. Please try again.');
@@ -1685,7 +1794,11 @@
         if (!completeRes.ok) {
             throw new Error(`Order complete failed (HTTP ${completeRes.status}): ${completeBody.error || completeBody.message || 'unknown error'}`);
         }
-        return { success: true, orderId: data.order_id };
+        return {
+            success: true,
+            orderId: data.order_id,
+            discogs_cleanup: completeBody.discogs_cleanup || null
+        };
     }
 
     function showPaymentError(message) {

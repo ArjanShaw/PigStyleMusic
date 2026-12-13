@@ -1,3 +1,13 @@
+<!-- ============================================================ -->
+<!-- FILE: /tiles/custom-checkout.html                            -->
+<!-- Admin custom checkout tile. Renders into                      -->
+<!-- #custom-checkout-container via custom-checkout.js.            -->
+<!--                                                              -->
+<!-- Includes styles for the Discogs Status box that shows         -->
+<!-- whether checked-out records had a discogs_listing_id and      -->
+<!-- whether their listing was successfully removed.               -->
+<!-- ============================================================ -->
+
 <div style="display: flex; flex-direction: column; align-items: center; justify-content: flex-start; height: 100%; background: white; border-radius: 16px; padding: 20px; gap: 10px; overflow: hidden; width: 100%;">
 
     <style>
@@ -17,6 +27,73 @@
         }
         #custom-checkout-container .cc-restock-tag { color: #28a745; font-size: 11px; }
         #custom-checkout-container .cc-writeoff-tag { color: #856404; font-size: 11px; }
+
+        /* Discogs cleanup status box */
+        #custom-checkout-container .cc-discogs-box {
+            margin-top: 12px;
+            border-radius: 8px;
+            overflow: hidden;
+            border: 1px solid #e0e0e0;
+        }
+        #custom-checkout-container .cc-discogs-box.is-success { border-color: #c3e6cb; }
+        #custom-checkout-container .cc-discogs-box.is-warning { border-color: #ffeeba; }
+        #custom-checkout-container .cc-discogs-box.is-error   { border-color: #f5c6cb; }
+        #custom-checkout-container .cc-discogs-header {
+            padding: 8px 12px;
+            font-weight: 700;
+            font-size: 13px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        #custom-checkout-container .cc-discogs-box.is-success .cc-discogs-header { background: #e8f5e9; color: #1b5e20; }
+        #custom-checkout-container .cc-discogs-box.is-warning .cc-discogs-header { background: #fff3cd; color: #856404; }
+        #custom-checkout-container .cc-discogs-box.is-error   .cc-discogs-header { background: #f8d7da; color: #721c24; }
+        #custom-checkout-container .cc-discogs-summary {
+            font-weight: 500;
+            font-size: 11px;
+            opacity: 0.85;
+        }
+        #custom-checkout-container .cc-discogs-body {
+            background: white;
+            padding: 6px 12px;
+            max-height: 180px;
+            overflow-y: auto;
+        }
+        #custom-checkout-container .cc-discogs-row {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            padding: 4px 0;
+            border-bottom: 1px dashed #eee;
+            font-size: 12px;
+        }
+        #custom-checkout-container .cc-discogs-row:last-child { border-bottom: none; }
+        #custom-checkout-container .cc-discogs-row .cc-dc-icon { flex-shrink: 0; }
+        #custom-checkout-container .cc-discogs-row .cc-dc-label { font-weight: 600; }
+        #custom-checkout-container .cc-discogs-row .cc-dc-note {
+            color: #888;
+            font-size: 11px;
+            word-break: break-word;
+        }
+        #custom-checkout-container .cc-discogs-row.status-deleted .cc-dc-label { color: #28a745; }
+        #custom-checkout-container .cc-discogs-row.status-failed  .cc-dc-label { color: #dc3545; }
+        #custom-checkout-container .cc-discogs-row.status-skipped .cc-dc-label { color: #856404; }
+        #custom-checkout-container .cc-discogs-dismiss {
+            margin-top: 12px;
+            width: 100%;
+            padding: 10px;
+            background: #6c757d;
+            color: white;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 13px;
+        }
+
         @media (max-width: 900px) {
             #custom-checkout-container .cc-grid-2 { grid-template-columns: 1fr !important; }
             #custom-checkout-container .cc-sticky { position: static !important; }

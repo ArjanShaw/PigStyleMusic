@@ -3376,6 +3376,7 @@ def process_return():
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
+
 @app.route('/api/returns/complete', methods=['POST'])
 @login_required
 @role_required(['admin'])
@@ -3394,6 +3395,10 @@ def complete_return():
       post_from = credit side (money leaves)
       post_to   = debit side  (money arrives)
       amount    = cents
+
+    After commit, best-effort delete Discogs listings for the SALE side
+    only. Returned records keep (or regain) their listings. Failures are
+    reported in `discogs_cleanup`, never fatal.
     """
     try:
         data = request.json or {}
@@ -3440,6 +3445,9 @@ def complete_return():
         return_total = round(return_subtotal + return_tax, 2)
         net_total = round(sale_total - return_total, 2)
 
+        # Record ids that were sold in this transaction — used for Discogs cleanup.
+        sale_record_ids = []
+
         conn = get_db()
         cursor = conn.cursor()
 
@@ -3479,10 +3487,12 @@ def complete_return():
                         float(it.get('price') or 0),
                     ))
                     if it.get('type') == 'record' and (it.get('original_id') or it.get('id')):
+                        rid = it.get('original_id') or it.get('id')
+                        sale_record_ids.append(rid)
                         cursor.execute('''
                             UPDATE records SET status_id = 3, date_sold = ?
                             WHERE id = ? AND status_id = 2
-                        ''', (datetime.now().strftime('%Y-%m-%d'), it.get('original_id') or it.get('id')))
+                        ''', (datetime.now().strftime('%Y-%m-%d'), rid))
 
             # --- 2) Return side — flip status for return_to_stock ---
             record_status_updates = []
@@ -3635,22 +3645,117 @@ def complete_return():
 
             conn.commit()
 
-            return jsonify({
-                'status': 'success',
-                'return_id': return_id,
-                'order_id': order_id,
-                'transaction_type': transaction_type,
-                'net_total': net_total,
-                'refunded': net_total < 0,
-                'refunded_amount': round(abs(net_total), 2) if net_total < 0 else 0.0,
-                'record_status_updates': record_status_updates,
-            }), 200
-
         except Exception as e:
             conn.rollback()
             raise
         finally:
             conn.close()
+
+        # ============================================================
+        # DISCOGS CLEANUP — sale side only, best-effort, never fatal.
+        # Runs AFTER the transaction is committed.
+        # ============================================================
+        discogs_cleanup = {
+            'checked': len(sale_record_ids),
+            'deleted': 0,
+            'failed': 0,
+            'skipped': 0,
+            'results': [],
+        }
+
+        if sale_record_ids:
+            try:
+                TOKEN = os.environ.get('DISCOGS_USER_TOKEN')
+                if not TOKEN:
+                    for rid in sale_record_ids:
+                        discogs_cleanup['skipped'] += 1
+                        discogs_cleanup['results'].append({
+                            'record_id': rid,
+                            'had_listing': False,
+                            'listing_id': None,
+                            'status': 'skipped',
+                            'error': 'Discogs token not configured',
+                        })
+                else:
+                    headers = {
+                        'Authorization': f'Discogs token={TOKEN}',
+                        'User-Agent': 'PigStyleMusic/1.0'
+                    }
+                    conn2 = get_db()
+                    try:
+                        cur2 = conn2.cursor()
+                        for rid in sale_record_ids:
+                            entry = {
+                                'record_id': rid,
+                                'had_listing': False,
+                                'listing_id': None,
+                                'status': 'skipped',
+                                'error': None,
+                            }
+                            try:
+                                cur2.execute(
+                                    'SELECT discogs_listing_id FROM records WHERE id = ?',
+                                    (rid,)
+                                )
+                                row = cur2.fetchone()
+                                listing_id = row['discogs_listing_id'] if row else None
+
+                                if not listing_id:
+                                    discogs_cleanup['skipped'] += 1
+                                    entry['status'] = 'skipped'
+                                    discogs_cleanup['results'].append(entry)
+                                    continue
+
+                                entry['had_listing'] = True
+                                entry['listing_id'] = listing_id
+
+                                try:
+                                    r = requests.delete(
+                                        f'https://api.discogs.com/marketplace/listings/{listing_id}',
+                                        headers=headers,
+                                        timeout=15
+                                    )
+                                    if r.status_code in (200, 204, 404):
+                                        cur2.execute(
+                                            'UPDATE records SET discogs_listing_id = NULL WHERE id = ?',
+                                            (rid,)
+                                        )
+                                        conn2.commit()
+                                        discogs_cleanup['deleted'] += 1
+                                        entry['status'] = 'deleted'
+                                    else:
+                                        discogs_cleanup['failed'] += 1
+                                        entry['status'] = 'failed'
+                                        entry['error'] = f'HTTP {r.status_code}: {r.text[:200]}'
+                                except Exception as e:
+                                    discogs_cleanup['failed'] += 1
+                                    entry['status'] = 'failed'
+                                    entry['error'] = str(e)
+
+                                discogs_cleanup['results'].append(entry)
+
+                            except Exception as e:
+                                discogs_cleanup['failed'] += 1
+                                entry['status'] = 'failed'
+                                entry['error'] = f'DB lookup failed: {e}'
+                                discogs_cleanup['results'].append(entry)
+                    finally:
+                        conn2.close()
+            except Exception as e:
+                app.logger.error(f"Discogs cleanup block raised for return {return_id}: {e}")
+                app.logger.error(traceback.format_exc())
+
+        return jsonify({
+            'status': 'success',
+            'return_id': return_id,
+            'order_id': order_id,
+            'transaction_type': transaction_type,
+            'net_total': net_total,
+            'refunded': net_total < 0,
+            'refunded_amount': round(abs(net_total), 2) if net_total < 0 else 0.0,
+            'record_status_updates': record_status_updates,
+            'discogs_cleanup': discogs_cleanup,
+        }), 200
 
     except Exception as e:
         app.logger.error(f"complete_return error: {e}")
@@ -14856,12 +14961,17 @@ def mark_order_read(order_id):
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
 
+
 @app.route('/api/order/complete', methods=['POST'])
 def order_complete():
     """
     Update order status and mark records as sold after successful payment.
     NO exception swallowing. If journal posting fails, the transaction
     rolls back and the endpoint returns a 500 with a traceback in the log.
+
+    After the sale is committed, best-effort delete any Discogs listings
+    for the sold records. Discogs failures NEVER fail the sale — they are
+    returned in `discogs_cleanup` so the UI can warn.
     """
     app.logger.info("=" * 60)
     app.logger.info("🔄 ORDER_COMPLETE called")
@@ -14878,6 +14988,9 @@ def order_complete():
     if not order_id:
         app.logger.error("❌ Missing order_id")
         return jsonify({'status': 'error', 'error': 'Missing order_id'}), 400
+
+    # Populated inside the transaction; used after commit for Discogs cleanup.
+    record_ids = []
 
     conn = get_db()
     try:
@@ -14897,7 +15010,14 @@ def order_complete():
 
         if order['order_status'] == 'completed':
             app.logger.info(f"✅ Order {order_id} already completed (idempotent)")
-            return jsonify({'status': 'success', 'message': 'Order already completed'}), 200
+            return jsonify({
+                'status': 'success',
+                'message': 'Order already completed',
+                'discogs_cleanup': {
+                    'checked': 0, 'deleted': 0, 'failed': 0, 'skipped': 0,
+                    'results': []
+                }
+            }), 200
 
         cursor.execute("BEGIN TRANSACTION")
         app.logger.info("🔄 Transaction started")
@@ -14914,7 +15034,7 @@ def order_complete():
 
         cursor.execute('SELECT record_id FROM order_items WHERE order_id = ?', (order_id,))
         order_items = cursor.fetchall()
-        record_ids = [row['record_id'] for row in order_items]
+        record_ids = [row['record_id'] for row in order_items if row['record_id'] is not None]
         app.logger.info(f"📀 Found {len(record_ids)} record(s): {record_ids}")
 
         if record_ids:
@@ -14945,6 +15065,100 @@ def order_complete():
         raise
     finally:
         conn.close()
+
+    # ============================================================
+    # DISCOGS CLEANUP — best-effort, never fatal.
+    # Runs AFTER the sale is durable.
+    # ============================================================
+    discogs_cleanup = {
+        'checked': len(record_ids),
+        'deleted': 0,
+        'failed': 0,
+        'skipped': 0,
+        'results': [],
+    }
+
+    if record_ids:
+        try:
+            TOKEN = os.environ.get('DISCOGS_USER_TOKEN')
+            if not TOKEN:
+                for rid in record_ids:
+                    discogs_cleanup['skipped'] += 1
+                    discogs_cleanup['results'].append({
+                        'record_id': rid,
+                        'had_listing': False,
+                        'listing_id': None,
+                        'status': 'skipped',
+                        'error': 'Discogs token not configured',
+                    })
+            else:
+                headers = {
+                    'Authorization': f'Discogs token={TOKEN}',
+                    'User-Agent': 'PigStyleMusic/1.0'
+                }
+                conn2 = get_db()
+                try:
+                    cur2 = conn2.cursor()
+                    for rid in record_ids:
+                        entry = {
+                            'record_id': rid,
+                            'had_listing': False,
+                            'listing_id': None,
+                            'status': 'skipped',
+                            'error': None,
+                        }
+                        try:
+                            cur2.execute(
+                                'SELECT discogs_listing_id FROM records WHERE id = ?',
+                                (rid,)
+                            )
+                            row = cur2.fetchone()
+                            listing_id = row['discogs_listing_id'] if row else None
+
+                            if not listing_id:
+                                discogs_cleanup['skipped'] += 1
+                                entry['status'] = 'skipped'
+                                discogs_cleanup['results'].append(entry)
+                                continue
+
+                            entry['had_listing'] = True
+                            entry['listing_id'] = listing_id
+
+                            try:
+                                r = requests.delete(
+                                    f'https://api.discogs.com/marketplace/listings/{listing_id}',
+                                    headers=headers,
+                                    timeout=15
+                                )
+                                if r.status_code in (200, 204, 404):
+                                    cur2.execute(
+                                        'UPDATE records SET discogs_listing_id = NULL WHERE id = ?',
+                                        (rid,)
+                                    )
+                                    conn2.commit()
+                                    discogs_cleanup['deleted'] += 1
+                                    entry['status'] = 'deleted'
+                                else:
+                                    discogs_cleanup['failed'] += 1
+                                    entry['status'] = 'failed'
+                                    entry['error'] = f'HTTP {r.status_code}: {r.text[:200]}'
+                            except Exception as e:
+                                discogs_cleanup['failed'] += 1
+                                entry['status'] = 'failed'
+                                entry['error'] = str(e)
+
+                            discogs_cleanup['results'].append(entry)
+
+                        except Exception as e:
+                            discogs_cleanup['failed'] += 1
+                            entry['status'] = 'failed'
+                            entry['error'] = f'DB lookup failed: {e}'
+                            discogs_cleanup['results'].append(entry)
+                finally:
+                    conn2.close()
+        except Exception as e:
+            app.logger.error(f"Discogs cleanup block raised for order {order_id}: {e}")
+            app.logger.error(traceback.format_exc())
 
     # Confirmation email — runs AFTER the journal commit.
     # Not part of the accounting integrity guarantee.
@@ -15001,7 +15215,8 @@ Thank you for shopping at PigStyle Music!
     return jsonify({
         'status': 'success',
         'message': f'Order completed, {len(record_ids)} records marked as sold',
-        'records_sold': len(record_ids)
+        'records_sold': len(record_ids),
+        'discogs_cleanup': discogs_cleanup,
     })
 
 @app.route('/api/record-orders/unread', methods=['GET'])
