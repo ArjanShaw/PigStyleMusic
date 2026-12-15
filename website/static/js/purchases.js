@@ -2,7 +2,6 @@
 (function() {
     'use strict';
 
-    // ===== API BASE URL =====
     const API_BASE = window.location.hostname === 'localhost'
         ? 'http://localhost:5000'
         : 'https://www.pigstylemusic.com';
@@ -11,19 +10,13 @@
     let purchases = [];
     let purchaseRecords = [];
     let dependenciesLoaded = false;
-
-    // Search state
     let searchQuery = '';
 
-    // Bulk action modal state
-    let bulkActionType = null;   // 'format' | 'status' | 'location'
+    let bulkActionType = null;
     let bulkActionPurchaseId = null;
-
-    // Cached dropdown data
     let cachedFormats = null;
     let cachedLocations = null;
 
-    // ===== CHECK DEPENDENCIES FOR LABEL PRINTING =====
     function checkDependencies() {
         if (typeof window.jspdf !== 'undefined' && typeof window.JsBarcode !== 'undefined') {
             dependenciesLoaded = true;
@@ -43,21 +36,14 @@
         setTimeout(checkDependencies, 500);
     });
 
-    // ===== PRINT LABELS =====
     window.printPurchaseLabels = async function(purchaseId) {
         if (!dependenciesLoaded) {
             showStatus('⏳ Loading label printer dependencies...', 'info');
             await new Promise(function(resolve) {
                 var waitInterval = setInterval(function() {
-                    if (dependenciesLoaded) {
-                        clearInterval(waitInterval);
-                        resolve();
-                    }
+                    if (dependenciesLoaded) { clearInterval(waitInterval); resolve(); }
                 }, 200);
-                setTimeout(function() {
-                    clearInterval(waitInterval);
-                    resolve();
-                }, 10000);
+                setTimeout(function() { clearInterval(waitInterval); resolve(); }, 10000);
             });
             if (!dependenciesLoaded) {
                 showStatus('❌ Label printer dependencies failed to load. Please refresh the page.', 'error');
@@ -69,25 +55,13 @@
 
         try {
             var url = API_BASE + '/records?batch_id=' + purchaseId + '&status_ids=1,2,3,4&limit=1000';
-            var response = await fetch(url, {
-                credentials: 'include',
-                mode: 'cors',
-                headers: { 'Accept': 'application/json' }
-            });
-
-            if (!response.ok) {
-                throw new Error('HTTP ' + response.status);
-            }
+            var response = await fetch(url, { credentials: 'include', mode: 'cors', headers: { 'Accept': 'application/json' } });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
 
             var data = await response.json();
-            if (data.status !== 'success') {
-                throw new Error(data.error || 'Failed to load records');
-            }
+            if (data.status !== 'success') throw new Error(data.error || 'Failed to load records');
 
             var records = data.records || [];
-
-            // ===== DECORATE RECORDS WITH NUMERIC ADDED-DATE LABEL =====
-            // e.g. "10/26" — derived from created_at, no DB changes needed.
             records = records.map(function(r) {
                 var addedLabel = '';
                 if (r.created_at) {
@@ -110,76 +84,48 @@
             showStatus('🖨️ Generating ' + records.length + ' labels for purchase #' + purchaseId + '...', 'info');
 
             if (window.LabelPrinter) {
-                await window.LabelPrinter.generatePriceTags(records, {
-                    title: 'Purchase #' + purchaseId + ' - ' + records.length + ' records'
-                });
+                await window.LabelPrinter.generatePriceTags(records, { title: 'Purchase #' + purchaseId + ' - ' + records.length + ' records' });
                 showStatus('✅ ' + records.length + ' labels printed for purchase #' + purchaseId, 'success');
             } else {
                 throw new Error('LabelPrinter not available');
             }
-
         } catch (error) {
             console.error('Print error:', error);
             showStatus('❌ Error printing labels: ' + error.message, 'error');
         }
     };
 
-    // ===== SHOW STATUS TOAST =====
     function showStatus(message, type = 'info') {
         let statusDiv = document.getElementById('purchases-status');
-
         if (!statusDiv) {
             const container = document.querySelector('.purchases-container') || document.body;
             const div = document.createElement('div');
             div.id = 'purchases-status';
             div.style.cssText = `
-                position: fixed;
-                bottom: 20px;
-                right: 20px;
-                padding: 12px 20px;
-                border-radius: 8px;
-                font-weight: 600;
-                z-index: 10002;
-                max-width: 400px;
-                display: none;
-                box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+                position: fixed; bottom: 20px; right: 20px; padding: 12px 20px;
+                border-radius: 8px; font-weight: 600; z-index: 10002; max-width: 400px;
+                display: none; box-shadow: 0 4px 12px rgba(0,0,0,0.15);
             `;
             container.appendChild(div);
             statusDiv = div;
         }
-
-        const colors = {
-            success: '#d4edda',
-            error: '#f8d7da',
-            warning: '#fff3cd',
-            info: '#cce5ff'
-        };
-        const textColors = {
-            success: '#155724',
-            error: '#721c24',
-            warning: '#856404',
-            info: '#004085'
-        };
-
+        const colors = { success: '#d4edda', error: '#f8d7da', warning: '#fff3cd', info: '#cce5ff' };
+        const textColors = { success: '#155724', error: '#721c24', warning: '#856404', info: '#004085' };
         statusDiv.style.display = 'block';
         statusDiv.style.background = colors[type] || '#f8f9fa';
         statusDiv.style.color = textColors[type] || '#333';
         statusDiv.textContent = message;
-
         setTimeout(() => { statusDiv.style.display = 'none'; }, 5000);
     }
 
-    // ===== LOAD PURCHASES =====
     async function loadPurchases() {
         const list = document.getElementById('purchases-list');
         if (!list) return;
-
         list.innerHTML = '<div style="text-align: center; padding: 20px; color: #888;">Loading...</div>';
 
         try {
             const response = await fetch(`${API_BASE}/api/inventory-purchases`, {
-                credentials: 'include',
-                mode: 'cors',
+                credentials: 'include', mode: 'cors',
                 headers: { 'Content-Type': 'application/json' }
             });
 
@@ -188,18 +134,13 @@
                     <div style="text-align: center; padding: 40px; color: #dc3545;">
                         <div style="font-size: 48px; margin-bottom: 10px;">🔒</div>
                         <p style="font-size: 16px; font-weight: 600;">Please log in to view purchases</p>
-                        <button onclick="window.showPage('login')" style="margin-top: 10px; padding: 8px 20px; background: #007bff; color: white; border: none; border-radius: 6px; cursor: pointer;">
-                            Go to Login
-                        </button>
+                        <button onclick="window.showPage('login')" style="margin-top: 10px; padding: 8px 20px; background: #007bff; color: white; border: none; border-radius: 6px; cursor: pointer;">Go to Login</button>
                     </div>
                 `;
                 return;
             }
 
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
 
             if (data.status === 'success') {
@@ -215,81 +156,48 @@
         }
     }
 
-    // ===== SEARCH: FILTER LOGIC =====
     function getFilteredPurchases() {
         if (!searchQuery) return purchases;
-
         const q = searchQuery.toLowerCase();
         const terms = q.split(/\s+/).filter(Boolean);
-
         return purchases.filter(p => {
-            const haystack = [
-                p.id,
-                p.seller_name,
-                p.seller_contact,
-                p.description,
-                p.amount_spent
-            ]
-                .filter(v => v !== null && v !== undefined)
-                .join(' ')
-                .toLowerCase();
-
+            const haystack = [p.id, p.seller_name, p.seller_contact, p.description, p.amount_spent, p.payment_method]
+                .filter(v => v !== null && v !== undefined).join(' ').toLowerCase();
             return terms.every(t => haystack.includes(t));
         });
     }
 
-    // ===== SEARCH: INPUT HANDLER =====
     window.purchasesSearch = function(value) {
         searchQuery = (value || '').trim();
-
         const clearEl = document.getElementById('purchases-search-clear');
         if (clearEl) clearEl.style.display = searchQuery ? 'block' : 'none';
-
         renderPurchases(getFilteredPurchases());
         updateSearchInfo();
     };
 
-    // ===== SEARCH: CLEAR HANDLER =====
     window.purchasesClearSearch = function() {
         searchQuery = '';
         const input = document.getElementById('purchases-search');
-        if (input) {
-            input.value = '';
-            input.focus();
-        }
+        if (input) { input.value = ''; input.focus(); }
         const clearEl = document.getElementById('purchases-search-clear');
         if (clearEl) clearEl.style.display = 'none';
-
         renderPurchases(getFilteredPurchases());
         updateSearchInfo();
     };
 
-    // ===== SEARCH: RESULT INDICATOR =====
     function updateSearchInfo() {
         const infoEl = document.getElementById('purchases-search-info');
         if (!infoEl) return;
-
-        if (!searchQuery) {
-            infoEl.style.display = 'none';
-            infoEl.textContent = '';
-            return;
-        }
-
+        if (!searchQuery) { infoEl.style.display = 'none'; infoEl.textContent = ''; return; }
         const shown = getFilteredPurchases().length;
         infoEl.style.display = 'block';
         infoEl.innerHTML = `🔍 Showing <strong>${shown}</strong> of <strong>${purchases.length}</strong> purchase(s) matching "<strong>${escapeHtml(searchQuery)}</strong>" — <a href="#" onclick="purchasesClearSearch(); return false;" style="color:#007bff;">clear</a>`;
     }
 
     function escapeHtml(str) {
-        return String(str)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
+        return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
-    // ===== RENDER PURCHASES =====
     function renderPurchases(purchasesList) {
         const list = document.getElementById('purchases-list');
         if (!list) return;
@@ -323,6 +231,7 @@
                     <th style="padding: 8px 10px; text-align: left; color: #333;">Description</th>
                     <th style="padding: 8px 10px; text-align: center; color: #333;">Records</th>
                     <th style="padding: 8px 10px; text-align: right; color: #333;">Amount</th>
+                    <th style="padding: 8px 10px; text-align: left; color: #333;">Paid</th>
                     <th style="padding: 8px 10px; text-align: center; color: #333;">Bill</th>
                     <th style="padding: 8px 10px; text-align: left; color: #333;">Created</th>
                     <th style="padding: 8px 10px; text-align: center; color: #333;">Actions</th>
@@ -334,63 +243,37 @@
             const isSelected = (p.id === selectedPurchaseId);
             const recordCount = p.record_count || 0;
             const createdAt = p.created_at ? new Date(p.created_at).toLocaleString() : '—';
-
             const editStyle = 'padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; background: #fffbe6; outline: none; cursor: text;';
+            const isCredit = p.payment_method === 'store_credit';
 
             html += `<tr ${isSelected ? 'style="background: #e3f2fd; cursor: pointer;"' : 'style="cursor: pointer;"'}
                          data-id="${p.id}"
                          onclick="purchasesRowClick(event, ${p.id})">
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; font-weight: 600;">${p.id}</td>
-
-                <td contenteditable="true"
-                    data-field="seller_name"
-                    data-purchase-id="${p.id}"
+                <td contenteditable="true" data-field="seller_name" data-purchase-id="${p.id}"
                     style="${editStyle} min-width: 120px;"
-                    onclick="event.stopPropagation();"
-                    onblur="purchasesInlineEdit(this)"
-                    onkeydown="purchasesCellKeydown(event, this)">${p.seller_name || ''}</td>
-
-                <td contenteditable="true"
-                    data-field="seller_contact"
-                    data-purchase-id="${p.id}"
+                    onclick="event.stopPropagation();" onblur="purchasesInlineEdit(this)" onkeydown="purchasesCellKeydown(event, this)">${p.seller_name || ''}</td>
+                <td contenteditable="true" data-field="seller_contact" data-purchase-id="${p.id}"
                     style="${editStyle} min-width: 120px;"
-                    onclick="event.stopPropagation();"
-                    onblur="purchasesInlineEdit(this)"
-                    onkeydown="purchasesCellKeydown(event, this)">${p.seller_contact || ''}</td>
-
-                <td contenteditable="true"
-                    data-field="description"
-                    data-purchase-id="${p.id}"
+                    onclick="event.stopPropagation();" onblur="purchasesInlineEdit(this)" onkeydown="purchasesCellKeydown(event, this)">${p.seller_contact || ''}</td>
+                <td contenteditable="true" data-field="description" data-purchase-id="${p.id}"
                     style="${editStyle} min-width: 180px; max-width: 320px;"
-                    onclick="event.stopPropagation();"
-                    onblur="purchasesInlineEdit(this)"
-                    onkeydown="purchasesCellKeydown(event, this)">${p.description || ''}</td>
-
+                    onclick="event.stopPropagation();" onblur="purchasesInlineEdit(this)" onkeydown="purchasesCellKeydown(event, this)">${p.description || ''}</td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center; color: #333;">${recordCount}</td>
-
-                <td contenteditable="true"
-                    data-field="amount_spent"
-                    data-purchase-id="${p.id}"
+                <td contenteditable="true" data-field="amount_spent" data-purchase-id="${p.id}"
                     style="${editStyle} text-align: right;"
-                    onclick="event.stopPropagation();"
-                    onblur="purchasesInlineEdit(this)"
-                    onkeydown="purchasesCellKeydown(event, this)">${p.amount_spent && p.amount_spent > 0 ? p.amount_spent.toFixed(2) : ''}</td>
-
+                    onclick="event.stopPropagation();" onblur="purchasesInlineEdit(this)" onkeydown="purchasesCellKeydown(event, this)">${p.amount_spent && p.amount_spent > 0 ? p.amount_spent.toFixed(2) : ''}</td>
+                <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; white-space: nowrap;">${isCredit ? '🔄 Store Credit' : '💵 Cash'}</td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center; color: #333;" onclick="event.stopPropagation();">
-                    ${p.bill_of_sale_path
-                        ? `<a href="${API_BASE}${p.bill_of_sale_path}" target="_blank" style="color: #007bff; text-decoration: none;" title="View bill">📄</a>`
-                        : '<span style="color: #999;">—</span>'}
+                    ${p.bill_of_sale_path ? `<a href="${API_BASE}${p.bill_of_sale_path}" target="_blank" style="color: #007bff; text-decoration: none;" title="View bill">📄</a>` : '<span style="color: #999;">—</span>'}
                 </td>
-
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #666; white-space: nowrap; font-size: 12px;">${createdAt}</td>
-
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center; position: relative;" onclick="event.stopPropagation();">
                     <button onclick="purchasesToggleRowActions(event, ${p.id})"
                             style="padding: 5px 12px; background: #6f42c1; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 11px; font-weight: 600;">
                         <i class="fas fa-bolt"></i> Actions <i class="fas fa-caret-down"></i>
                     </button>
-                    <div id="purchases-row-menu-${p.id}"
-                         class="purchases-row-action-menu"
+                    <div id="purchases-row-menu-${p.id}" class="purchases-row-action-menu"
                          style="display: none; position: absolute; top: 100%; right: 8px; margin-top: 2px; background: white; border: 1px solid #ddd; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.15); z-index: 1000; min-width: 210px; padding: 6px 0; text-align: left;">
                         <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'view')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
                             <i class="fas fa-eye" style="width: 20px; color: #007bff;"></i> View Records
@@ -402,6 +285,9 @@
                             <i class="fas fa-print" style="width: 20px; color: #17a2b8;"></i> Print Labels ${recordCount > 0 ? `(${recordCount})` : ''}
                         </div>
                         <div style="height: 1px; background: #eee; margin: 4px 0;"></div>
+                        <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'toggle-payment')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                            <i class="fas fa-exchange-alt" style="width: 20px; color: #6f42c1;"></i> Toggle Cash / Store Credit
+                        </div>
                         <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'set-format')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
                             <i class="fas fa-compact-disc" style="width: 20px; color: #e83e8c;"></i> Set Format…
                         </div>
@@ -425,34 +311,26 @@
 
         expandedRows.forEach(id => {
             const row = list.querySelector(`tr[data-id="${id}"]`);
-            if (row) {
-                loadPurchaseRecords(id);
-            }
+            if (row) loadPurchaseRecords(id);
         });
     }
 
-    // ===== ROW CLICK =====
     window.purchasesRowClick = function(event, id) {
         if (event.target.isContentEditable) return;
         if (event.target.closest('a, button, input, select, .purchases-row-action-menu')) return;
         purchasesSelect(id);
     };
 
-    // ===== CELL KEYBOARD HANDLER =====
     window.purchasesCellKeydown = function(event, cell) {
-        if (event.key === 'Enter') {
-            event.preventDefault();
-            cell.blur();
-        } else if (event.key === 'Escape') {
+        if (event.key === 'Enter') { event.preventDefault(); cell.blur(); }
+        else if (event.key === 'Escape') {
             event.preventDefault();
             const purchaseId = cell.dataset.purchaseId;
             const field = cell.dataset.field;
             const purchase = purchases.find(p => String(p.id) === String(purchaseId));
             if (purchase) {
                 if (field === 'amount_spent') {
-                    cell.textContent = purchase.amount_spent && purchase.amount_spent > 0
-                        ? purchase.amount_spent.toFixed(2)
-                        : '';
+                    cell.textContent = purchase.amount_spent && purchase.amount_spent > 0 ? purchase.amount_spent.toFixed(2) : '';
                 } else {
                     cell.textContent = purchase[field] || '';
                 }
@@ -461,18 +339,14 @@
         }
     };
 
-    // ===== INLINE EDIT HANDLER =====
     window.purchasesInlineEdit = async function(cell) {
         const purchaseId = cell.dataset.purchaseId;
         const field = cell.dataset.field;
         const rawValue = cell.textContent.trim();
-
         const purchase = purchases.find(p => String(p.id) === String(purchaseId));
         if (!purchase) return;
 
-        let oldValue;
-        let newValue;
-
+        let oldValue, newValue;
         if (field === 'amount_spent') {
             oldValue = (purchase.amount_spent || 0);
             newValue = parseFloat(rawValue) || 0;
@@ -492,70 +366,42 @@
         }
 
         cell.style.background = '#fff3cd';
-
-        const payload = {};
-        if (field === 'amount_spent') {
-            payload.total_purchase_price = newValue;
-        } else {
-            payload[field] = newValue;
-        }
-
+        const payload = field === 'amount_spent' ? { total_purchase_price: newValue } : { [field]: newValue };
         const url = field === 'amount_spent'
             ? `${API_BASE}/api/inventory-purchases/${purchaseId}`
             : `${API_BASE}/api/purchases/${purchaseId}`;
 
         try {
             const response = await fetch(url, {
-                method: 'PUT',
-                credentials: 'include',
-                mode: 'cors',
+                method: 'PUT', credentials: 'include', mode: 'cors',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
             });
-
             const data = await response.json();
-
             if (data.status === 'success') {
                 purchase[field] = newValue;
-
-                if (field === 'amount_spent') {
-                    cell.textContent = newValue > 0 ? newValue.toFixed(2) : '';
-                }
-
+                if (field === 'amount_spent') cell.textContent = newValue > 0 ? newValue.toFixed(2) : '';
                 cell.style.background = '#d4edda';
                 setTimeout(() => { cell.style.background = '#fffbe6'; }, 800);
-
                 showStatus(`✅ Updated ${field.replace('_', ' ')}`, 'success');
-
-                // Re-apply search filter in case the edited field affects the match
-                if (searchQuery) {
-                    renderPurchases(getFilteredPurchases());
-                    updateSearchInfo();
-                }
+                if (searchQuery) { renderPurchases(getFilteredPurchases()); updateSearchInfo(); }
             } else {
-                if (field === 'amount_spent') {
-                    cell.textContent = oldValue > 0 ? oldValue.toFixed(2) : '';
-                } else {
-                    cell.textContent = oldValue;
-                }
+                if (field === 'amount_spent') cell.textContent = oldValue > 0 ? oldValue.toFixed(2) : '';
+                else cell.textContent = oldValue;
                 cell.style.background = '#f8d7da';
                 setTimeout(() => { cell.style.background = '#fffbe6'; }, 800);
                 showStatus(`❌ ${data.error || 'Update failed'}`, 'error');
             }
         } catch (err) {
             console.error('Inline edit error:', err);
-            if (field === 'amount_spent') {
-                cell.textContent = oldValue > 0 ? oldValue.toFixed(2) : '';
-            } else {
-                cell.textContent = oldValue;
-            }
+            if (field === 'amount_spent') cell.textContent = oldValue > 0 ? oldValue.toFixed(2) : '';
+            else cell.textContent = oldValue;
             cell.style.background = '#f8d7da';
             setTimeout(() => { cell.style.background = '#fffbe6'; }, 800);
             showStatus('❌ Error: ' + err.message, 'error');
         }
     };
 
-    // ===== UPLOAD BILL =====
     window.uploadPurchaseBill = function(purchaseId) {
         const input = document.createElement('input');
         input.type = 'file';
@@ -563,22 +409,14 @@
         input.onchange = async function(e) {
             const file = e.target.files[0];
             if (!file) return;
-
             const formData = new FormData();
             formData.append('bill_image', file);
-
             showStatus('📤 Uploading bill...', 'info');
-
             try {
                 const response = await fetch(`${API_BASE}/api/purchases/${purchaseId}/bill`, {
-                    method: 'POST',
-                    credentials: 'include',
-                    mode: 'cors',
-                    body: formData
+                    method: 'POST', credentials: 'include', mode: 'cors', body: formData
                 });
-
                 const data = await response.json();
-
                 if (data.status === 'success') {
                     showStatus('✅ Bill uploaded', 'success');
                     loadPurchases();
@@ -593,40 +431,32 @@
         input.click();
     };
 
-    // ===== UPDATE STATS =====
     function updateStats(purchasesList) {
         const total = purchasesList.length;
         const complete = purchasesList.filter(p => (p.record_count || 0) > 0).length;
         const draft = total - complete;
         const totalRecords = purchasesList.reduce((sum, p) => sum + (p.record_count || 0), 0);
-
         const totalEl = document.getElementById('purchases-total-count');
         const completeEl = document.getElementById('purchases-complete-count');
         const draftEl = document.getElementById('purchases-draft-count');
         const recordsEl = document.getElementById('purchases-total-records');
-
         if (totalEl) totalEl.textContent = total;
         if (completeEl) completeEl.textContent = complete;
         if (draftEl) draftEl.textContent = draft;
         if (recordsEl) recordsEl.textContent = totalRecords;
     }
 
-    // ===== SELECT PURCHASE =====
     window.purchasesSelect = async function(id) {
         selectedPurchaseId = id;
-
         document.querySelectorAll('#purchases-list tr[data-id]').forEach(row => {
             row.style.background = row.dataset.id == id ? '#e3f2fd' : '';
         });
-
         await loadPurchaseRecords(id);
     };
 
-    // ===== LOAD PURCHASE RECORDS =====
     async function loadPurchaseRecords(purchaseId) {
         const list = document.getElementById('purchases-list');
         if (!list) return;
-
         const row = list.querySelector(`tr[data-id="${purchaseId}"]`);
         if (!row) return;
 
@@ -638,17 +468,10 @@
 
         try {
             const response = await fetch(`${API_BASE}/records?batch_id=${purchaseId}&status_ids=1,2,3,4&limit=500`, {
-                credentials: 'include',
-                mode: 'cors',
-                headers: { 'Content-Type': 'application/json' }
+                credentials: 'include', mode: 'cors', headers: { 'Content-Type': 'application/json' }
             });
-
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
-
             if (data.status === 'success') {
                 purchaseRecords = data.records || [];
                 renderPurchaseRecords(purchaseId, purchaseRecords);
@@ -659,16 +482,14 @@
         }
     }
 
-    // ===== RENDER PURCHASE RECORDS =====
     function renderPurchaseRecords(purchaseId, records) {
         const list = document.getElementById('purchases-list');
         if (!list) return;
-
         const row = list.querySelector(`tr[data-id="${purchaseId}"]`);
         if (!row) return;
 
         let html = `<tr class="purchase-details" style="background: #f8f9fa;">
-            <td colspan="9" style="padding: 10px;">
+            <td colspan="10" style="padding: 10px;">
                 <div style="font-weight: 600; color: #333; margin-bottom: 8px;">📀 Records (${records.length})</div>
                 <div style="max-height: 200px; overflow-y: auto;">`;
 
@@ -676,20 +497,17 @@
             html += '<div style="text-align: center; padding: 20px; color: #999;">No records linked to this purchase</div>';
         } else {
             html += `<table style="width: 100%; border-collapse: collapse; font-size: 12px;">
-                <thead>
-                    <tr style="background: #e9ecef;">
-                        <th style="padding: 4px 8px; text-align: left; color: #333;">ID</th>
-                        <th style="padding: 4px 8px; text-align: left; color: #333;">Artist</th>
-                        <th style="padding: 4px 8px; text-align: left; color: #333;">Title</th>
-                        <th style="padding: 4px 8px; text-align: left; color: #333;">Format</th>
-                        <th style="padding: 4px 8px; text-align: left; color: #333;">Location</th>
-                        <th style="padding: 4px 8px; text-align: left; color: #333;">Sleeve</th>
-                        <th style="padding: 4px 8px; text-align: left; color: #333;">Disc</th>
-                        <th style="padding: 4px 8px; text-align: right; color: #333;">Price</th>
-                        <th style="padding: 4px 8px; text-align: center; color: #333;">Status</th>
-                    </tr>
-                </thead>
-                <tbody>`;
+                <thead><tr style="background: #e9ecef;">
+                    <th style="padding: 4px 8px; text-align: left; color: #333;">ID</th>
+                    <th style="padding: 4px 8px; text-align: left; color: #333;">Artist</th>
+                    <th style="padding: 4px 8px; text-align: left; color: #333;">Title</th>
+                    <th style="padding: 4px 8px; text-align: left; color: #333;">Format</th>
+                    <th style="padding: 4px 8px; text-align: left; color: #333;">Location</th>
+                    <th style="padding: 4px 8px; text-align: left; color: #333;">Sleeve</th>
+                    <th style="padding: 4px 8px; text-align: left; color: #333;">Disc</th>
+                    <th style="padding: 4px 8px; text-align: right; color: #333;">Price</th>
+                    <th style="padding: 4px 8px; text-align: center; color: #333;">Status</th>
+                </tr></thead><tbody>`;
 
             records.forEach(r => {
                 const status = r.status_name || 'Unknown';
@@ -709,52 +527,43 @@
                     <td style="padding: 4px 8px; border-bottom: 1px solid #eee; text-align: center; color: #333;">${status}</td>
                 </tr>`;
             });
-
             html += '</tbody></table>';
         }
-
         html += `</div></td></tr>`;
-
         row.insertAdjacentHTML('afterend', html);
     }
 
-    // ===== CREATE NEW PURCHASE =====
     window.purchasesCreate = async function() {
-        const sellerName = prompt('Enter seller name:');
-        if (!sellerName) return;
-        const contact = prompt('Enter contact (phone/email) [optional]:') || '';
-        const description = prompt('Enter description [optional]:') || '';
-        const amount = prompt('Enter total purchase price ($) [optional, default 0]:') || '0';
-        const amountValue = parseFloat(amount) || 0;
-
         try {
             const response = await fetch(`${API_BASE}/api/inventory-purchases`, {
-                method: 'POST',
-                credentials: 'include',
-                mode: 'cors',
+                method: 'POST', credentials: 'include', mode: 'cors',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    seller_name: sellerName,
-                    seller_contact: contact,
-                    description: description,
-                    amount_spent: amountValue
+                    seller_name: '',
+                    seller_contact: '',
+                    description: '',
+                    amount_spent: 0,
+                    payment_method: 'cash'
                 })
             });
 
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
             if (data.status === 'success') {
-                showStatus('✅ Purchase created successfully!', 'success');
-                loadPurchases();
+                showStatus('✅ Blank purchase added — edit inline', 'success');
+                await loadPurchases();
                 if (data.purchase_id) {
                     selectedPurchaseId = data.purchase_id;
-                    setTimeout(() => purchasesSelect(data.purchase_id), 300);
+                    setTimeout(() => {
+                        const row = document.querySelector(`#purchases-list tr[data-id="${data.purchase_id}"]`);
+                        if (row) {
+                            const firstCell = row.querySelector('td[contenteditable="true"]');
+                            if (firstCell) firstCell.focus();
+                        }
+                    }, 200);
                 }
             } else {
-                showStatus('❌ Error: ' + (data.error || 'Failed to create purchase'), 'error');
+                showStatus('❌ ' + (data.error || 'Failed to create purchase'), 'error');
             }
         } catch (err) {
             console.error('Error creating purchase:', err);
@@ -762,101 +571,81 @@
         }
     };
 
-    // ===== REFRESH =====
     window.purchasesRefresh = function() {
         loadPurchases();
         showStatus('✅ Refreshed', 'success');
     };
 
-    // ============================================================
-    // ===== ROW ACTIONS DROPDOWN =====
-    // ============================================================
-
     window.purchasesToggleRowActions = function(event, purchaseId) {
         event.stopPropagation();
-
-        // Close all other open menus
         document.querySelectorAll('.purchases-row-action-menu').forEach(m => {
-            if (m.id !== `purchases-row-menu-${purchaseId}`) {
-                m.style.display = 'none';
-            }
+            if (m.id !== `purchases-row-menu-${purchaseId}`) m.style.display = 'none';
         });
-
         const menu = document.getElementById(`purchases-row-menu-${purchaseId}`);
         if (!menu) return;
         menu.style.display = menu.style.display === 'block' ? 'none' : 'block';
     };
 
-    // Close row menus when clicking elsewhere
     document.addEventListener('click', function(e) {
         document.querySelectorAll('.purchases-row-action-menu').forEach(m => {
-            if (!m.contains(e.target) && !e.target.closest('button')) {
-                m.style.display = 'none';
-            }
+            if (!m.contains(e.target) && !e.target.closest('button')) m.style.display = 'none';
         });
     });
 
     function closeAllRowMenus() {
-        document.querySelectorAll('.purchases-row-action-menu').forEach(m => {
-            m.style.display = 'none';
-        });
+        document.querySelectorAll('.purchases-row-action-menu').forEach(m => { m.style.display = 'none'; });
     }
 
     window.purchasesRowAction = async function(purchaseId, action) {
         closeAllRowMenus();
-
-        // Every action operates on the purchase that owns the row
         selectedPurchaseId = purchaseId;
 
-        if (action === 'view') {
-            await loadPurchaseRecords(purchaseId);
+        if (action === 'view') await loadPurchaseRecords(purchaseId);
+        else if (action === 'upload-bill') uploadPurchaseBill(purchaseId);
+        else if (action === 'print') printPurchaseLabels(purchaseId);
+        else if (action === 'toggle-payment') {
+            const p = purchases.find(x => x.id === purchaseId);
+            const newMethod = (p && p.payment_method === 'store_credit') ? 'cash' : 'store_credit';
+            try {
+                const resp = await fetch(`${API_BASE}/api/inventory-purchases/${purchaseId}`, {
+                    method: 'PUT', credentials: 'include', mode: 'cors',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ payment_method: newMethod })
+                });
+                const data = await resp.json();
+                if (data.status === 'success') {
+                    showStatus(`✅ Payment method set to ${newMethod === 'store_credit' ? 'Store Credit' : 'Cash'}`, 'success');
+                    loadPurchases();
+                } else {
+                    showStatus('❌ ' + (data.error || 'Toggle failed'), 'error');
+                }
+            } catch (err) {
+                showStatus('❌ ' + err.message, 'error');
+            }
         }
-        else if (action === 'upload-bill') {
-            uploadPurchaseBill(purchaseId);
-        }
-        else if (action === 'print') {
-            printPurchaseLabels(purchaseId);
-        }
-        else if (action === 'set-format') {
-            await openBulkModal('format', purchaseId);
-        }
-        else if (action === 'set-status') {
-            await openBulkModal('status', purchaseId);
-        }
-        else if (action === 'move-location') {
-            await openBulkModal('location', purchaseId);
-        }
-        else if (action === 'delete') {
-            purchasesDelete(purchaseId);
-        }
+        else if (action === 'set-format') await openBulkModal('format', purchaseId);
+        else if (action === 'set-status') await openBulkModal('status', purchaseId);
+        else if (action === 'move-location') await openBulkModal('location', purchaseId);
+        else if (action === 'delete') purchasesDelete(purchaseId);
     };
-
-    // ============================================================
-    // ===== BULK ACTION MODAL =====
-    // ============================================================
 
     async function openBulkModal(type, purchaseId) {
         bulkActionType = type;
         bulkActionPurchaseId = purchaseId;
-
         const modal = document.getElementById('purchases-action-modal');
         const titleEl = document.getElementById('purchases-action-title');
         const descEl = document.getElementById('purchases-action-desc');
         const bodyEl = document.getElementById('purchases-action-body');
         const statusEl = document.getElementById('purchases-action-status');
         const confirmBtn = document.getElementById('purchases-action-confirm');
-
         statusEl.style.display = 'none';
         confirmBtn.disabled = false;
         confirmBtn.innerHTML = '<i class="fas fa-check"></i> Apply';
 
-        // Count records first
         let recordCount = 0;
         try {
             const resp = await fetch(`${API_BASE}/records?batch_id=${purchaseId}&status_ids=1,2,3,4&limit=1000`, {
-                credentials: 'include',
-                mode: 'cors',
-                headers: { 'Accept': 'application/json' }
+                credentials: 'include', mode: 'cors', headers: { 'Accept': 'application/json' }
             });
             const data = await resp.json();
             recordCount = (data.records || []).length;
@@ -875,35 +664,24 @@
             descEl.textContent = 'Apply a single format to all ' + recordCount + ' record(s) in this purchase.';
             bodyEl.innerHTML = '<div style="text-align:center; padding:20px; color:#888;">Loading formats…</div>';
             modal.style.display = 'flex';
-
             const formats = await fetchFormats();
-            if (!formats.length) {
-                bodyEl.innerHTML = '<div style="color:#dc3545;">No formats available.</div>';
-                return;
-            }
+            if (!formats.length) { bodyEl.innerHTML = '<div style="color:#dc3545;">No formats available.</div>'; return; }
             bodyEl.innerHTML = buildSelectHtml('format-select', formats.map(f => ({ value: f.id, label: f.name })), 'Choose a format…');
-        }
-        else if (type === 'status') {
+        } else if (type === 'status') {
             titleEl.textContent = '✅ Set Status — Purchase #' + purchaseId;
             descEl.textContent = 'Apply a single status to all ' + recordCount + ' record(s) in this purchase.';
-            const options = [
+            bodyEl.innerHTML = buildSelectHtml('status-select', [
                 { value: 1, label: 'Draft (Inactive)' },
                 { value: 2, label: 'Active' }
-            ];
-            bodyEl.innerHTML = buildSelectHtml('status-select', options, 'Choose a status…');
+            ], 'Choose a status…');
             modal.style.display = 'flex';
-        }
-        else if (type === 'location') {
+        } else if (type === 'location') {
             titleEl.textContent = '📍 Move to Location — Purchase #' + purchaseId;
             descEl.textContent = 'Move all ' + recordCount + ' record(s) in this purchase to a single location.';
             bodyEl.innerHTML = '<div style="text-align:center; padding:20px; color:#888;">Loading locations…</div>';
             modal.style.display = 'flex';
-
             const locations = await fetchLocations();
-            if (!locations.length) {
-                bodyEl.innerHTML = '<div style="color:#dc3545;">No locations available.</div>';
-                return;
-            }
+            if (!locations.length) { bodyEl.innerHTML = '<div style="color:#dc3545;">No locations available.</div>'; return; }
             bodyEl.innerHTML =
                 buildSelectHtml('location-select', locations.map(l => ({ value: l.id, label: l.display_name || l.name })), 'Choose a location…') +
                 '<label style="display:flex; align-items:center; gap:8px; margin-top:12px; font-size:13px; color:#333;">' +
@@ -915,9 +693,7 @@
     function buildSelectHtml(id, options, placeholder) {
         let html = `<select id="${id}" style="width:100%; padding:10px; border:2px solid #ddd; border-radius:8px; font-size:14px; background:white; color:#333;">`;
         html += `<option value="">${placeholder}</option>`;
-        options.forEach(o => {
-            html += `<option value="${o.value}">${o.label}</option>`;
-        });
+        options.forEach(o => { html += `<option value="${o.value}">${o.label}</option>`; });
         html += `</select>`;
         return html;
     }
@@ -940,17 +716,11 @@
         el.style.color = textColors[type] || '#333';
     }
 
-    // ============================================================
-    // ===== APPLY BULK ACTION =====
-    // ============================================================
-
     window.purchasesApplyBulkAction = async function() {
         if (!bulkActionType || !bulkActionPurchaseId) return;
-
         const confirmBtn = document.getElementById('purchases-action-confirm');
         const statusEl = document.getElementById('purchases-action-status');
         statusEl.style.display = 'none';
-
         let payload = {};
 
         if (bulkActionType === 'format') {
@@ -958,14 +728,12 @@
             const val = sel ? sel.value : '';
             if (!val) { showModalStatus('Please choose a format.', 'warning'); return; }
             payload.format_id = parseInt(val, 10);
-        }
-        else if (bulkActionType === 'status') {
+        } else if (bulkActionType === 'status') {
             const sel = document.getElementById('status-select');
             const val = sel ? sel.value : '';
             if (!val) { showModalStatus('Please choose a status.', 'warning'); return; }
             payload.status_id = parseInt(val, 10);
-        }
-        else if (bulkActionType === 'location') {
+        } else if (bulkActionType === 'location') {
             const sel = document.getElementById('location-select');
             const val = sel ? sel.value : '';
             if (!val) { showModalStatus('Please choose a location.', 'warning'); return; }
@@ -974,13 +742,10 @@
             payload.clear_location_index = clearIdx ? clearIdx.checked : true;
         }
 
-        // Fetch the purchase's records to get IDs
         let recordIds = [];
         try {
             const resp = await fetch(`${API_BASE}/records?batch_id=${bulkActionPurchaseId}&status_ids=1,2,3,4&limit=1000`, {
-                credentials: 'include',
-                mode: 'cors',
-                headers: { 'Accept': 'application/json' }
+                credentials: 'include', mode: 'cors', headers: { 'Accept': 'application/json' }
             });
             const data = await resp.json();
             recordIds = (data.records || []).map(r => r.id);
@@ -988,45 +753,27 @@
             showModalStatus('❌ Could not load records: ' + err.message, 'error');
             return;
         }
-
-        if (recordIds.length === 0) {
-            showModalStatus('⚠️ No records to update.', 'warning');
-            return;
-        }
+        if (recordIds.length === 0) { showModalStatus('⚠️ No records to update.', 'warning'); return; }
 
         const sel = document.getElementById(bulkActionType === 'format' ? 'format-select'
-                                        : bulkActionType === 'status' ? 'status-select'
-                                        : 'location-select');
+            : bulkActionType === 'status' ? 'status-select' : 'location-select');
         const chosenLabel = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '';
-        const actionWord = bulkActionType === 'format' ? 'format'
-                         : bulkActionType === 'status' ? 'status'
-                         : 'location';
-        if (!confirm(`Apply "${chosenLabel}" as new ${actionWord} to ${recordIds.length} record(s) in purchase #${bulkActionPurchaseId}?`)) {
-            return;
-        }
+        const actionWord = bulkActionType === 'format' ? 'format' : bulkActionType === 'status' ? 'status' : 'location';
+        if (!confirm(`Apply "${chosenLabel}" as new ${actionWord} to ${recordIds.length} record(s) in purchase #${bulkActionPurchaseId}?`)) return;
 
         confirmBtn.disabled = true;
         confirmBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Applying…';
 
         try {
             const response = await fetch(`${API_BASE}/api/records/bulk-update`, {
-                method: 'POST',
-                credentials: 'include',
-                mode: 'cors',
+                method: 'POST', credentials: 'include', mode: 'cors',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    record_ids: recordIds,
-                    ...payload
-                })
+                body: JSON.stringify({ record_ids: recordIds, ...payload })
             });
-
             const result = await response.json();
-
             if (result.status === 'success') {
                 showModalStatus(`✅ Updated ${result.updated_count} record(s).`, 'success');
                 showStatus(`✅ Updated ${result.updated_count} record(s)`, 'success');
-
-                // Refresh the row's detail table if it's open
                 const list = document.getElementById('purchases-list');
                 const row = list ? list.querySelector(`tr[data-id="${bulkActionPurchaseId}"]`) : null;
                 if (row) {
@@ -1036,10 +783,7 @@
                         loadPurchaseRecords(bulkActionPurchaseId);
                     }
                 }
-
-                setTimeout(() => {
-                    purchasesCloseActionModal();
-                }, 900);
+                setTimeout(() => { purchasesCloseActionModal(); }, 900);
             } else {
                 showModalStatus('❌ ' + (result.error || 'Update failed'), 'error');
                 confirmBtn.disabled = false;
@@ -1052,74 +796,37 @@
         }
     };
 
-    // ============================================================
-    // ===== DROPDOWN DATA FETCHERS =====
-    // ============================================================
-
     async function fetchFormats() {
         if (cachedFormats) return cachedFormats;
         try {
-            const resp = await fetch(`${API_BASE}/api/formats`, {
-                credentials: 'include',
-                mode: 'cors',
-                headers: { 'Accept': 'application/json' }
-            });
+            const resp = await fetch(`${API_BASE}/api/formats`, { credentials: 'include', mode: 'cors', headers: { 'Accept': 'application/json' } });
             const data = await resp.json();
-            if (data.status === 'success' && Array.isArray(data.formats)) {
-                cachedFormats = data.formats;
-                return cachedFormats;
-            }
-        } catch (err) {
-            console.error('fetchFormats error:', err);
-        }
+            if (data.status === 'success' && Array.isArray(data.formats)) { cachedFormats = data.formats; return cachedFormats; }
+        } catch (err) { console.error('fetchFormats error:', err); }
         return [];
     }
 
     async function fetchLocations() {
         if (cachedLocations) return cachedLocations;
         try {
-            const resp = await fetch(`${API_BASE}/api/locations`, {
-                credentials: 'include',
-                mode: 'cors',
-                headers: { 'Accept': 'application/json' }
-            });
+            const resp = await fetch(`${API_BASE}/api/locations`, { credentials: 'include', mode: 'cors', headers: { 'Accept': 'application/json' } });
             const data = await resp.json();
-            if (data.status === 'success' && Array.isArray(data.locations)) {
-                cachedLocations = data.locations;
-                return cachedLocations;
-            }
-        } catch (err) {
-            console.error('fetchLocations error:', err);
-        }
+            if (data.status === 'success' && Array.isArray(data.locations)) { cachedLocations = data.locations; return cachedLocations; }
+        } catch (err) { console.error('fetchLocations error:', err); }
         return [];
     }
 
-    // ===== DELETE PURCHASE =====
     window.purchasesDelete = async function(purchaseId) {
         closeAllRowMenus();
-
         const id = purchaseId || selectedPurchaseId;
-        if (!id) {
-            showStatus('Please select a purchase first.', 'warning');
-            return;
-        }
-
-        if (!confirm('Are you sure you want to delete purchase #' + id + '? Records will be unlinked (not deleted).')) {
-            return;
-        }
-
+        if (!id) { showStatus('Please select a purchase first.', 'warning'); return; }
+        if (!confirm('Are you sure you want to delete purchase #' + id + '? Records will be unlinked (not deleted).')) return;
         try {
             const response = await fetch(`${API_BASE}/api/inventory-purchases/${id}`, {
-                method: 'DELETE',
-                credentials: 'include',
-                mode: 'cors',
+                method: 'DELETE', credentials: 'include', mode: 'cors',
                 headers: { 'Content-Type': 'application/json' }
             });
-
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
             if (data.status === 'success') {
                 showStatus('✅ Purchase deleted.', 'success');
@@ -1134,7 +841,6 @@
         }
     };
 
-    // ===== INITIALIZE =====
     window.initPurchases = function() {
         console.log('Purchases initialized');
         selectedPurchaseId = null;

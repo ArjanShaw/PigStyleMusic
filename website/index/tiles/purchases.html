@@ -1,7 +1,6 @@
 <div style="display: flex; flex-direction: column; align-items: center; justify-content: flex-start; height: 100%; background: white; border-radius: 16px; padding: 20px; gap: 10px; overflow: hidden; width: 100%;">
     <h2 style="color: #333; margin: 0 0 5px 0;">📦 Inventory Purchases</h2>
 
-    <!-- Stats -->
     <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 10px; width: 100%;">
         <div style="background: #f8f9fa; border-radius: 8px; padding: 10px; text-align: center; border: 1px solid #eee;">
             <div style="font-size: 20px; color: #007bff;" id="purchases-total-count">0</div>
@@ -21,7 +20,6 @@
         </div>
     </div>
 
-    <!-- Actions -->
     <div style="display: flex; gap: 8px; width: 100%; flex-wrap: wrap; align-items: center;">
         <button onclick="purchasesCreate()" style="padding: 8px 16px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;">
             <i class="fas fa-plus"></i> New Purchase
@@ -30,22 +28,18 @@
             <i class="fas fa-sync"></i> Refresh
         </button>
         <div style="flex: 1; min-width: 180px; position: relative;">
-            <input type="text"
-                   id="purchases-search"
+            <input type="text" id="purchases-search"
                    placeholder="🔍 Search seller, contact, description, ID…"
                    oninput="purchasesSearch(this.value)"
                    style="width: 100%; padding: 8px 30px 8px 12px; border: 2px solid #ddd; border-radius: 8px; font-size: 13px; color: #333; box-sizing: border-box; outline: none;">
-            <span id="purchases-search-clear"
-                  onclick="purchasesClearSearch()"
+            <span id="purchases-search-clear" onclick="purchasesClearSearch()"
                   style="display: none; position: absolute; right: 10px; top: 50%; transform: translateY(-50%); cursor: pointer; color: #999; font-size: 16px; font-weight: bold;"
                   title="Clear search">&times;</span>
         </div>
     </div>
 
-    <!-- Search result indicator -->
     <div id="purchases-search-info" style="display: none; width: 100%; font-size: 12px; color: #666; margin-top: -4px;"></div>
 
-    <!-- Purchases Table -->
     <div style="width: 100%; flex: 1; overflow-y: auto; border: 1px solid #eee; border-radius: 8px; padding: 5px;">
         <div id="purchases-list" style="width: 100%;">
             <div style="text-align: center; padding: 40px; color: #999;">Loading purchases...</div>
@@ -53,22 +47,15 @@
     </div>
 </div>
 
-<!-- ========== BULK ACTION MODAL ========== -->
 <div id="purchases-action-modal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.6); z-index: 10001; align-items: center; justify-content: center;">
     <div style="background: white; border-radius: 16px; max-width: 480px; width: 95%; padding: 28px; box-shadow: 0 20px 60px rgba(0,0,0,0.3);">
         <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 16px;">
             <h2 id="purchases-action-title" style="margin: 0; color: #333; font-size: 20px;">Bulk Action</h2>
             <button onclick="purchasesCloseActionModal()" style="background: none; border: none; font-size: 28px; cursor: pointer; color: #999; padding: 0 8px;">&times;</button>
         </div>
-
         <p id="purchases-action-desc" style="color: #666; font-size: 14px; margin: 0 0 16px 0;"></p>
-
-        <div id="purchases-action-body">
-            <!-- Filled by JS -->
-        </div>
-
+        <div id="purchases-action-body"></div>
         <div id="purchases-action-status" style="margin-top: 12px; display: none; padding: 10px; border-radius: 8px; font-size: 13px;"></div>
-
         <div style="display: flex; gap: 10px; margin-top: 20px; justify-content: flex-end;">
             <button onclick="purchasesCloseActionModal()" style="padding: 10px 20px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600;">Cancel</button>
             <button id="purchases-action-confirm" onclick="purchasesApplyBulkAction()" style="padding: 10px 20px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600;">
@@ -79,14 +66,7 @@
 </div>
 
 <style>
-    .purchases-row-action-menu .pa-item:hover {
-        background: #f8f9fa;
-    }
-    #purchases-list tr[data-id]:hover {
-        background: #f1f8ff !important;
-    }
-    #purchases-search:focus {
-        border-color: #007bff;
-        box-shadow: 0 0 0 3px rgba(0,123,255,0.1);
-    }
+    .purchases-row-action-menu .pa-item:hover { background: #f8f9fa; }
+    #purchases-list tr[data-id]:hover { background: #f1f8ff !important; }
+    #purchases-search:focus { border-color: #007bff; box-shadow: 0 0 0 3px rgba(0,123,255,0.1); }
 </style>
