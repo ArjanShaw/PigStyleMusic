@@ -1,4 +1,4 @@
-// Purchases page - Inventory Purchase Management
+// Purchases page - Inventory Purchase & Expense Management
 (function() {
     'use strict';
 
@@ -16,6 +16,14 @@
     let bulkActionPurchaseId = null;
     let cachedFormats = null;
     let cachedLocations = null;
+    let cachedExpenseAccounts = null;
+
+    const PAYMENT_LABELS = {
+        cash: '💵 Register Cash',
+        bank: '🏦 Bank / ATM',
+        store_credit: '🔄 Store Credit'
+    };
+    const PAYMENT_ORDER = ['cash', 'bank', 'store_credit'];
 
     function checkDependencies() {
         if (typeof window.jspdf !== 'undefined' && typeof window.JsBarcode !== 'undefined') {
@@ -161,7 +169,7 @@
         const q = searchQuery.toLowerCase();
         const terms = q.split(/\s+/).filter(Boolean);
         return purchases.filter(p => {
-            const haystack = [p.id, p.seller_name, p.seller_contact, p.description, p.amount_spent, p.payment_method]
+            const haystack = [p.id, p.seller_name, p.seller_contact, p.description, p.amount_spent, p.payment_method, p.purchase_type, p.expense_account_name]
                 .filter(v => v !== null && v !== undefined).join(' ').toLowerCase();
             return terms.every(t => haystack.includes(t));
         });
@@ -211,7 +219,7 @@
                     </div>
                 </div>`;
             } else {
-                list.innerHTML = '<div style="text-align: center; padding: 20px; color: #999;">No purchases found. Click "New Purchase" to create one.</div>';
+                list.innerHTML = '<div style="text-align: center; padding: 20px; color: #999;">No purchases found. Click "New Expense" to create one.</div>';
             }
             return;
         }
@@ -226,10 +234,10 @@
             <thead>
                 <tr style="background: #f8f9fa; border-bottom: 2px solid #ddd;">
                     <th style="padding: 8px 10px; text-align: left; color: #333;">ID</th>
+                    <th style="padding: 8px 10px; text-align: left; color: #333;">Type</th>
                     <th style="padding: 8px 10px; text-align: left; color: #333;">Seller</th>
                     <th style="padding: 8px 10px; text-align: left; color: #333;">Contact</th>
                     <th style="padding: 8px 10px; text-align: left; color: #333;">Description</th>
-                    <th style="padding: 8px 10px; text-align: center; color: #333;">Records</th>
                     <th style="padding: 8px 10px; text-align: right; color: #333;">Amount</th>
                     <th style="padding: 8px 10px; text-align: left; color: #333;">Paid</th>
                     <th style="padding: 8px 10px; text-align: center; color: #333;">Bill</th>
@@ -241,15 +249,46 @@
 
         purchasesList.forEach(p => {
             const isSelected = (p.id === selectedPurchaseId);
-            const recordCount = p.record_count || 0;
             const createdAt = p.created_at ? new Date(p.created_at).toLocaleString() : '—';
             const editStyle = 'padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; background: #fffbe6; outline: none; cursor: text;';
-            const isCredit = p.payment_method === 'store_credit';
+            const isExpense = p.purchase_type === 'expense';
+            const paymentLabel = PAYMENT_LABELS[p.payment_method] || PAYMENT_LABELS.cash;
+            const typeBadge = isExpense
+                ? `<span style="background:#ffe8cc;color:#b35c00;padding:2px 6px;border-radius:4px;font-size:11px;">💸 ${escapeHtml(p.expense_account_name || 'Expense')}</span>`
+                : `<span style="background:#e3f2fd;color:#0b5ed7;padding:2px 6px;border-radius:4px;font-size:11px;">📦 Inventory</span>`;
+
+            // Type-specific action items
+            const inventoryActions = !isExpense ? `
+                <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'view')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                    <i class="fas fa-eye" style="width: 20px; color: #007bff;"></i> View Records
+                </div>
+                <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'print')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                    <i class="fas fa-print" style="width: 20px; color: #17a2b8;"></i> Print Labels
+                </div>
+                <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'set-format')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                    <i class="fas fa-compact-disc" style="width: 20px; color: #e83e8c;"></i> Set Format…
+                </div>
+                <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'set-status')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                    <i class="fas fa-toggle-on" style="width: 20px; color: #28a745;"></i> Set Status…
+                </div>
+                <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'move-location')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                    <i class="fas fa-map-marker-alt" style="width: 20px; color: #fd7e14;"></i> Move to Location…
+                </div>
+                <div style="height: 1px; background: #eee; margin: 4px 0;"></div>
+            ` : '';
+
+            const expenseActions = isExpense ? `
+                <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'set-expense-account')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                    <i class="fas fa-tag" style="width: 20px; color: #fd7e14;"></i> Set Expense Account…
+                </div>
+                <div style="height: 1px; background: #eee; margin: 4px 0;"></div>
+            ` : '';
 
             html += `<tr ${isSelected ? 'style="background: #e3f2fd; cursor: pointer;"' : 'style="cursor: pointer;"'}
                          data-id="${p.id}"
                          onclick="purchasesRowClick(event, ${p.id})">
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; font-weight: 600;">${p.id}</td>
+                <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; white-space: nowrap;">${typeBadge}</td>
                 <td contenteditable="true" data-field="seller_name" data-purchase-id="${p.id}"
                     style="${editStyle} min-width: 120px;"
                     onclick="event.stopPropagation();" onblur="purchasesInlineEdit(this)" onkeydown="purchasesCellKeydown(event, this)">${p.seller_name || ''}</td>
@@ -259,11 +298,10 @@
                 <td contenteditable="true" data-field="description" data-purchase-id="${p.id}"
                     style="${editStyle} min-width: 180px; max-width: 320px;"
                     onclick="event.stopPropagation();" onblur="purchasesInlineEdit(this)" onkeydown="purchasesCellKeydown(event, this)">${p.description || ''}</td>
-                <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center; color: #333;">${recordCount}</td>
                 <td contenteditable="true" data-field="amount_spent" data-purchase-id="${p.id}"
                     style="${editStyle} text-align: right;"
                     onclick="event.stopPropagation();" onblur="purchasesInlineEdit(this)" onkeydown="purchasesCellKeydown(event, this)">${p.amount_spent && p.amount_spent > 0 ? p.amount_spent.toFixed(2) : ''}</td>
-                <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; white-space: nowrap;">${isCredit ? '🔄 Store Credit' : '💵 Cash'}</td>
+                <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; white-space: nowrap;">${paymentLabel}</td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center; color: #333;" onclick="event.stopPropagation();">
                     ${p.bill_of_sale_path ? `<a href="${API_BASE}${p.bill_of_sale_path}" target="_blank" style="color: #007bff; text-decoration: none;" title="View bill">📄</a>` : '<span style="color: #999;">—</span>'}
                 </td>
@@ -274,28 +312,17 @@
                         <i class="fas fa-bolt"></i> Actions <i class="fas fa-caret-down"></i>
                     </button>
                     <div id="purchases-row-menu-${p.id}" class="purchases-row-action-menu"
-                         style="display: none; position: absolute; top: 100%; right: 8px; margin-top: 2px; background: white; border: 1px solid #ddd; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.15); z-index: 1000; min-width: 210px; padding: 6px 0; text-align: left;">
-                        <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'view')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
-                            <i class="fas fa-eye" style="width: 20px; color: #007bff;"></i> View Records
-                        </div>
+                         style="display: none; position: absolute; top: 100%; right: 8px; margin-top: 2px; background: white; border: 1px solid #ddd; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.15); z-index: 1000; min-width: 250px; padding: 6px 0; text-align: left;">
                         <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'upload-bill')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
                             <i class="fas fa-file-upload" style="width: 20px; color: #6c757d;"></i> Upload Bill
                         </div>
-                        <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'print')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
-                            <i class="fas fa-print" style="width: 20px; color: #17a2b8;"></i> Print Labels ${recordCount > 0 ? `(${recordCount})` : ''}
-                        </div>
-                        <div style="height: 1px; background: #eee; margin: 4px 0;"></div>
+                        ${inventoryActions}
+                        ${expenseActions}
                         <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'toggle-payment')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
-                            <i class="fas fa-exchange-alt" style="width: 20px; color: #6f42c1;"></i> Toggle Cash / Store Credit
+                            <i class="fas fa-exchange-alt" style="width: 20px; color: #6f42c1;"></i> Cycle Payment (Cash → Bank → Credit)
                         </div>
-                        <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'set-format')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
-                            <i class="fas fa-compact-disc" style="width: 20px; color: #e83e8c;"></i> Set Format…
-                        </div>
-                        <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'set-status')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
-                            <i class="fas fa-toggle-on" style="width: 20px; color: #28a745;"></i> Set Status…
-                        </div>
-                        <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'move-location')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
-                            <i class="fas fa-map-marker-alt" style="width: 20px; color: #fd7e14;"></i> Move to Location…
+                        <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'toggle-type')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                            <i class="fas fa-right-left" style="width: 20px; color: #0d6efd;"></i> Toggle Type (Inventory ↔ Expense)
                         </div>
                         <div style="height: 1px; background: #eee; margin: 4px 0;"></div>
                         <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'delete')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #dc3545;">
@@ -367,9 +394,7 @@
 
         cell.style.background = '#fff3cd';
         const payload = field === 'amount_spent' ? { total_purchase_price: newValue } : { [field]: newValue };
-        const url = field === 'amount_spent'
-            ? `${API_BASE}/api/inventory-purchases/${purchaseId}`
-            : `${API_BASE}/api/purchases/${purchaseId}`;
+        const url = `${API_BASE}/api/inventory-purchases/${purchaseId}`;
 
         try {
             const response = await fetch(url, {
@@ -533,24 +558,32 @@
         row.insertAdjacentHTML('afterend', html);
     }
 
+    // Creates a blank EXPENSE row with a sensible default expense account
     window.purchasesCreate = async function() {
+        const accounts = await fetchExpenseAccounts();
+        const preferred = accounts.find(a => a.code === '6090')
+                       || accounts.find(a => a.code === '6030')
+                       || accounts[0];
+        const body = {
+            seller_name: '',
+            seller_contact: '',
+            description: '',
+            amount_spent: 0,
+            payment_method: 'cash',
+            purchase_type: 'expense'
+        };
+        if (preferred) body.expense_account_id = preferred.id;
+
         try {
             const response = await fetch(`${API_BASE}/api/inventory-purchases`, {
                 method: 'POST', credentials: 'include', mode: 'cors',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    seller_name: '',
-                    seller_contact: '',
-                    description: '',
-                    amount_spent: 0,
-                    payment_method: 'cash'
-                })
+                body: JSON.stringify(body)
             });
-
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
             if (data.status === 'success') {
-                showStatus('✅ Blank purchase added — edit inline', 'success');
+                showStatus('✅ Blank expense added — edit inline, toggle Type for inventory', 'success');
                 await loadPurchases();
                 if (data.purchase_id) {
                     selectedPurchaseId = data.purchase_id;
@@ -563,7 +596,7 @@
                     }, 200);
                 }
             } else {
-                showStatus('❌ ' + (data.error || 'Failed to create purchase'), 'error');
+                showStatus('❌ ' + (data.error || 'Failed to create'), 'error');
             }
         } catch (err) {
             console.error('Error creating purchase:', err);
@@ -605,16 +638,17 @@
         else if (action === 'print') printPurchaseLabels(purchaseId);
         else if (action === 'toggle-payment') {
             const p = purchases.find(x => x.id === purchaseId);
-            const newMethod = (p && p.payment_method === 'store_credit') ? 'cash' : 'store_credit';
+            const cur = p && p.payment_method ? p.payment_method : 'cash';
+            const next = PAYMENT_ORDER[(PAYMENT_ORDER.indexOf(cur) + 1) % PAYMENT_ORDER.length];
             try {
                 const resp = await fetch(`${API_BASE}/api/inventory-purchases/${purchaseId}`, {
                     method: 'PUT', credentials: 'include', mode: 'cors',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ payment_method: newMethod })
+                    body: JSON.stringify({ payment_method: next })
                 });
                 const data = await resp.json();
                 if (data.status === 'success') {
-                    showStatus(`✅ Payment method set to ${newMethod === 'store_credit' ? 'Store Credit' : 'Cash'}`, 'success');
+                    showStatus(`✅ Payment method set to ${PAYMENT_LABELS[next] || next}`, 'success');
                     loadPurchases();
                 } else {
                     showStatus('❌ ' + (data.error || 'Toggle failed'), 'error');
@@ -623,11 +657,93 @@
                 showStatus('❌ ' + err.message, 'error');
             }
         }
+        else if (action === 'toggle-type') {
+            const p = purchases.find(x => x.id === purchaseId);
+            const newType = (p && p.purchase_type === 'expense') ? 'inventory' : 'expense';
+            const payload = { purchase_type: newType };
+            if (newType === 'expense') {
+                const accounts = await fetchExpenseAccounts();
+                const preferred = accounts.find(a => a.code === '6090')
+                               || accounts.find(a => a.code === '6030')
+                               || accounts[0];
+                if (preferred) payload.expense_account_id = preferred.id;
+            }
+            try {
+                const resp = await fetch(`${API_BASE}/api/inventory-purchases/${purchaseId}`, {
+                    method: 'PUT', credentials: 'include', mode: 'cors',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await resp.json();
+                if (data.status === 'success') {
+                    showStatus(`✅ Type set to ${newType === 'expense' ? 'Expense' : 'Inventory'}`, 'success');
+                    loadPurchases();
+                } else {
+                    showStatus('❌ ' + (data.error || 'Toggle failed'), 'error');
+                }
+            } catch (err) {
+                showStatus('❌ ' + err.message, 'error');
+            }
+        }
+        else if (action === 'set-expense-account') {
+            await openExpenseAccountModal(purchaseId);
+        }
         else if (action === 'set-format') await openBulkModal('format', purchaseId);
         else if (action === 'set-status') await openBulkModal('status', purchaseId);
         else if (action === 'move-location') await openBulkModal('location', purchaseId);
         else if (action === 'delete') purchasesDelete(purchaseId);
     };
+
+    async function fetchExpenseAccounts() {
+        if (cachedExpenseAccounts) return cachedExpenseAccounts;
+        try {
+            const resp = await fetch(`${API_BASE}/api/expense-accounts`, {
+                credentials: 'include', mode: 'cors', headers: { 'Accept': 'application/json' }
+            });
+            const data = await resp.json();
+            if (data.status === 'success' && Array.isArray(data.accounts)) {
+                cachedExpenseAccounts = data.accounts;
+                return cachedExpenseAccounts;
+            }
+        } catch (err) { console.error('fetchExpenseAccounts error:', err); }
+        return [];
+    }
+
+    async function openExpenseAccountModal(purchaseId) {
+        const modal = document.getElementById('purchases-action-modal');
+        const titleEl = document.getElementById('purchases-action-title');
+        const descEl = document.getElementById('purchases-action-desc');
+        const bodyEl = document.getElementById('purchases-action-body');
+        const statusEl = document.getElementById('purchases-action-status');
+        const confirmBtn = document.getElementById('purchases-action-confirm');
+
+        bulkActionType = 'expense-account';
+        bulkActionPurchaseId = purchaseId;
+        statusEl.style.display = 'none';
+        confirmBtn.disabled = false;
+        confirmBtn.innerHTML = '<i class="fas fa-check"></i> Save';
+
+        titleEl.textContent = '🏷️ Set Expense Account — Purchase #' + purchaseId;
+        descEl.textContent = 'Choose the expense account this purchase should debit.';
+        bodyEl.innerHTML = '<div style="text-align:center; padding:20px; color:#888;">Loading accounts…</div>';
+        modal.style.display = 'flex';
+
+        const accounts = await fetchExpenseAccounts();
+        if (!accounts.length) {
+            bodyEl.innerHTML = '<div style="color:#dc3545;">No expense accounts available.</div>';
+            return;
+        }
+        const p = purchases.find(x => x.id === purchaseId);
+        const currentId = p ? p.expense_account_id : null;
+        let html = `<select id="expense-account-select" style="width:100%; padding:10px; border:2px solid #ddd; border-radius:8px; font-size:14px; background:white; color:#333;">`;
+        html += `<option value="">Choose an expense account…</option>`;
+        accounts.forEach(a => {
+            const sel = (a.id === currentId) ? ' selected' : '';
+            html += `<option value="${a.id}"${sel}>${a.code} — ${a.name}</option>`;
+        });
+        html += `</select>`;
+        bodyEl.innerHTML = html;
+    }
 
     async function openBulkModal(type, purchaseId) {
         bulkActionType = type;
@@ -721,8 +837,39 @@
         const confirmBtn = document.getElementById('purchases-action-confirm');
         const statusEl = document.getElementById('purchases-action-status');
         statusEl.style.display = 'none';
-        let payload = {};
 
+        if (bulkActionType === 'expense-account') {
+            const sel = document.getElementById('expense-account-select');
+            const val = sel ? sel.value : '';
+            if (!val) { showModalStatus('Please choose an expense account.', 'warning'); return; }
+            confirmBtn.disabled = true;
+            confirmBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving…';
+            try {
+                const resp = await fetch(`${API_BASE}/api/inventory-purchases/${bulkActionPurchaseId}`, {
+                    method: 'PUT', credentials: 'include', mode: 'cors',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ expense_account_id: parseInt(val, 10) })
+                });
+                const data = await resp.json();
+                if (data.status === 'success') {
+                    showModalStatus('✅ Expense account updated.', 'success');
+                    showStatus('✅ Expense account updated', 'success');
+                    setTimeout(() => { purchasesCloseActionModal(); }, 700);
+                    loadPurchases();
+                } else {
+                    showModalStatus('❌ ' + (data.error || 'Update failed'), 'error');
+                    confirmBtn.disabled = false;
+                    confirmBtn.innerHTML = '<i class="fas fa-check"></i> Save';
+                }
+            } catch (err) {
+                showModalStatus('❌ ' + err.message, 'error');
+                confirmBtn.disabled = false;
+                confirmBtn.innerHTML = '<i class="fas fa-check"></i> Save';
+            }
+            return;
+        }
+
+        let payload = {};
         if (bulkActionType === 'format') {
             const sel = document.getElementById('format-select');
             const val = sel ? sel.value : '';

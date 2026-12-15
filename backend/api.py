@@ -4147,6 +4147,7 @@ def parse_purchase_from_journal(entry):
     
     return purchase
  
+
 @app.route('/api/inventory-purchases', methods=['GET'])
 @login_required
 @role_required(['admin'])
@@ -4171,6 +4172,9 @@ def get_inventory_purchases():
                 p.created_at,
                 p.updated_at,
                 p.payment_method,
+                p.purchase_type,
+                p.expense_account_id,
+                ea.name AS expense_account_name,
                 COUNT(r.id) as record_count,
                 COALESCE(
                     (SELECT amount / 100.0 
@@ -4182,6 +4186,7 @@ def get_inventory_purchases():
                 ) as amount_spent
             FROM purchases p
             LEFT JOIN records r ON r.batch_id = p.id
+            LEFT JOIN accounts ea ON ea.id = p.expense_account_id
             WHERE 1=1
         '''
         params = []
@@ -4212,6 +4217,9 @@ def get_inventory_purchases():
                 'bill_of_sale_path': row['bill_of_sale_path'],
                 'amount_spent': float(row['amount_spent'] or 0),
                 'payment_method': row['payment_method'] or 'cash',
+                'purchase_type': row['purchase_type'] or 'inventory',
+                'expense_account_id': row['expense_account_id'],
+                'expense_account_name': row['expense_account_name'] or '',
                 'created_at': row['created_at'],
                 'updated_at': row['updated_at'],
                 'record_count': row['record_count'] or 0
@@ -4262,8 +4270,33 @@ def create_inventory_purchase():
             return jsonify({'status': 'error', 'error': 'amount_spent cannot be negative'}), 400
 
         payment_method = (data.get('payment_method') or 'cash').lower()
-        if payment_method not in ('cash', 'store_credit'):
+        if payment_method not in ('cash', 'bank', 'store_credit'):
             return jsonify({'status': 'error', 'error': 'Invalid payment_method'}), 400
+
+        purchase_type = (data.get('purchase_type') or 'inventory').lower()
+        if purchase_type not in ('inventory', 'expense'):
+            return jsonify({'status': 'error', 'error': 'Invalid purchase_type'}), 400
+
+        if purchase_type == 'expense' and payment_method == 'store_credit':
+            return jsonify({'status': 'error',
+                            'error': 'Expense purchases cannot be paid with store credit'}), 400
+
+        expense_account_id = None
+        if purchase_type == 'expense':
+            expense_account_id = data.get('expense_account_id')
+            if not expense_account_id:
+                return jsonify({'status': 'error', 'error': 'expense_account_id is required'}), 400
+            conn_tmp = get_db()
+            cur_tmp = conn_tmp.cursor()
+            cur_tmp.execute('SELECT id, code FROM accounts WHERE id = ?', (expense_account_id,))
+            acct_row = cur_tmp.fetchone()
+            conn_tmp.close()
+            if not acct_row:
+                return jsonify({'status': 'error', 'error': 'Expense account not found'}), 400
+            if acct_row['code'] == '5000':
+                return jsonify({'status': 'error',
+                                'error': 'COGS (5000) is posted automatically at sale time; '
+                                         'pick another expense account'}), 400
 
         purchase_date = data.get('purchase_date') or datetime.now().strftime('%Y-%m-%d')
 
@@ -4271,22 +4304,24 @@ def create_inventory_purchase():
         cursor = conn.cursor()
 
         cursor.execute('''
-            INSERT INTO purchases (seller_name, seller_contact, description, payment_method, created_at, updated_at)
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-        ''', (seller_name, seller_contact, description_text, payment_method))
+            INSERT INTO purchases (seller_name, seller_contact, description, payment_method,
+                                   purchase_type, expense_account_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ''', (seller_name, seller_contact, description_text, payment_method,
+              purchase_type, expense_account_id))
         purchase_id = cursor.lastrowid
 
         if amount_spent > 0:
-            desc = (f"Inventory purchase | seller: {seller_name} | contact: {seller_contact} | "
+            desc = (f"{'Expense' if purchase_type == 'expense' else 'Inventory'} purchase | "
+                    f"seller: {seller_name} | contact: {seller_contact} | "
                     f"amount: {amount_spent:.2f} | date: {purchase_date} | desc: {description_text}")
-            cursor.execute('SELECT id FROM accounts WHERE code = ?', ('1050',))
-            inventory_row = cursor.fetchone()
-            if not inventory_row:
-                conn.rollback(); conn.close()
-                return jsonify({'status': 'error', 'error': 'Inventory account (1050) not found'}), 500
-            inventory_id = inventory_row['id']
 
-            credit_code = '2015' if payment_method == 'store_credit' else '1017'
+            CREDIT_CODE = {
+                'cash':         '1017',   # Cash - Register (Purchases)
+                'bank':         '1010',   # Bluevine Bank  (use '1025' for FNBO)
+                'store_credit': '2015',   # Store Credit Liability
+            }
+            credit_code = CREDIT_CODE[payment_method]
             cursor.execute('SELECT id FROM accounts WHERE code = ?', (credit_code,))
             credit_row = cursor.fetchone()
             if not credit_row:
@@ -4294,26 +4329,37 @@ def create_inventory_purchase():
                 return jsonify({'status': 'error', 'error': f'Account ({credit_code}) not found'}), 500
             credit_id = credit_row['id']
 
+            if purchase_type == 'expense':
+                debit_id = expense_account_id
+            else:
+                cursor.execute('SELECT id FROM accounts WHERE code = ?', ('1050',))
+                inventory_row = cursor.fetchone()
+                if not inventory_row:
+                    conn.rollback(); conn.close()
+                    return jsonify({'status': 'error', 'error': 'Inventory account (1050) not found'}), 500
+                debit_id = inventory_row['id']
+
             cursor.execute('''
                 INSERT INTO journal_entries_simple
                     (transaction_date, description, source_type, source_id,
                      post_from, post_to, amount)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
             ''', (purchase_date, desc, 'purchase', str(purchase_id),
-                  credit_id, inventory_id, int(round(amount_spent * 100))))
+                  credit_id, debit_id, int(round(amount_spent * 100))))
 
         conn.commit()
         conn.close()
 
         return jsonify({
             'status': 'success',
-            'message': 'Inventory purchase recorded',
+            'message': 'Purchase recorded',
             'purchase_id': purchase_id,
             'amount_spent': amount_spent,
-            'payment_method': payment_method
+            'payment_method': payment_method,
+            'purchase_type': purchase_type
         })
     except Exception as e:
-        app.logger.error(f"Error creating inventory purchase: {str(e)}")
+        app.logger.error(f"Error creating purchase: {str(e)}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
@@ -4362,6 +4408,9 @@ def get_inventory_purchase(purchase_id):
                 p.description,
                 p.bill_of_sale_path,
                 p.payment_method,
+                p.purchase_type,
+                p.expense_account_id,
+                ea.name AS expense_account_name,
                 p.created_at,
                 p.updated_at,
                 COALESCE(
@@ -4373,6 +4422,7 @@ def get_inventory_purchase(purchase_id):
                     0
                 ) as amount_spent
             FROM purchases p
+            LEFT JOIN accounts ea ON ea.id = p.expense_account_id
             WHERE p.id = ?
         '''
         cursor.execute(query, (purchase_id,))
@@ -4393,12 +4443,42 @@ def get_inventory_purchase(purchase_id):
                 'description': row['description'] or '',
                 'bill_of_sale_path': row['bill_of_sale_path'],
                 'payment_method': row['payment_method'] or 'cash',
+                'purchase_type': row['purchase_type'] or 'inventory',
+                'expense_account_id': row['expense_account_id'],
+                'expense_account_name': row['expense_account_name'] or '',
                 'created_at': row['created_at']
             }
         })
     except Exception as e:
         app.logger.error(f"Error getting inventory purchase: {str(e)}")
         return jsonify({'status': 'error', 'error': str(e)}), 500
+
+
+@app.route('/api/expense-accounts', methods=['GET'])
+@login_required
+@role_required(['admin'])
+def list_expense_accounts():
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT id, code, name FROM accounts
+            WHERE type = 'expense' AND code != '5000'
+            ORDER BY code
+        ''')
+        rows = cursor.fetchall()
+        conn.close()
+        return jsonify({
+            'status': 'success',
+            'accounts': [
+                {'id': r['id'], 'code': r['code'], 'name': r['name']}
+                for r in rows
+            ]
+        })
+    except Exception as e:
+        app.logger.error(f"Error listing expense accounts: {str(e)}")
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
 
 @app.route('/api/inventory-purchases/<int:purchase_id>', methods=['PUT'])
 @login_required
@@ -4412,7 +4492,11 @@ def update_inventory_purchase(purchase_id):
         conn = get_db()
         cursor = conn.cursor()
 
-        cursor.execute('SELECT id, seller_name, seller_contact, description, payment_method FROM purchases WHERE id = ?', (purchase_id,))
+        cursor.execute('''
+            SELECT id, seller_name, seller_contact, description, payment_method,
+                   purchase_type, expense_account_id
+            FROM purchases WHERE id = ?
+        ''', (purchase_id,))
         purchase = cursor.fetchone()
         if not purchase:
             conn.close()
@@ -4430,6 +4514,29 @@ def update_inventory_purchase(purchase_id):
         if 'description' in data:
             update_fields.append('description = ?')
             params.append((data['description'] or '').strip())
+        if 'expense_account_id' in data:
+            new_acct_id = data['expense_account_id']
+            cursor.execute('SELECT id, code FROM accounts WHERE id = ?', (new_acct_id,))
+            acct_row = cursor.fetchone()
+            if not acct_row:
+                conn.close()
+                return jsonify({'status': 'error', 'error': 'Expense account not found'}), 400
+            if acct_row['code'] == '5000':
+                conn.close()
+                return jsonify({'status': 'error',
+                                'error': 'COGS (5000) is posted automatically at sale time; '
+                                         'pick another expense account'}), 400
+            update_fields.append('expense_account_id = ?')
+            params.append(new_acct_id)
+
+        # Allow toggling purchase_type
+        purchase_type = (data.get('purchase_type') or purchase['purchase_type'] or 'inventory').lower()
+        if purchase_type not in ('inventory', 'expense'):
+            conn.close()
+            return jsonify({'status': 'error', 'error': 'Invalid purchase_type'}), 400
+        if 'purchase_type' in data:
+            update_fields.append('purchase_type = ?')
+            params.append(purchase_type)
 
         if update_fields:
             update_fields.append('updated_at = CURRENT_TIMESTAMP')
@@ -4437,11 +4544,17 @@ def update_inventory_purchase(purchase_id):
             cursor.execute(f"UPDATE purchases SET {', '.join(update_fields)} WHERE id = ?", params)
 
         method = (data.get('payment_method') or purchase['payment_method'] or 'cash').lower()
-        if method not in ('cash', 'store_credit'):
+        if method not in ('cash', 'bank', 'store_credit'):
             conn.close()
             return jsonify({'status': 'error', 'error': 'Invalid payment_method'}), 400
 
-        credit_code = '2015' if method == 'store_credit' else '1017'
+        if purchase_type == 'expense' and method == 'store_credit':
+            conn.close()
+            return jsonify({'status': 'error',
+                            'error': 'Expense purchases cannot be paid with store credit'}), 400
+
+        CREDIT_CODE = {'cash': '1017', 'bank': '1010', 'store_credit': '2015'}
+        credit_code = CREDIT_CODE[method]
         cursor.execute('SELECT id FROM accounts WHERE code = ?', (credit_code,))
         credit_row = cursor.fetchone()
         if not credit_row:
@@ -4449,7 +4562,21 @@ def update_inventory_purchase(purchase_id):
             return jsonify({'status': 'error', 'error': f'Account ({credit_code}) not found'}), 500
         credit_id = credit_row['id']
 
-        if 'total_purchase_price' in data or 'payment_method' in data:
+        # Re-resolve debit side based on (possibly new) purchase_type
+        if purchase_type == 'expense':
+            cursor.execute('SELECT expense_account_id FROM purchases WHERE id = ?', (purchase_id,))
+            row = cursor.fetchone()
+            debit_id = row['expense_account_id'] if row else None
+            if not debit_id:
+                conn.close()
+                return jsonify({'status': 'error',
+                                'error': 'Expense account not set — use Set Expense Account first'}), 400
+        else:
+            cursor.execute('SELECT id FROM accounts WHERE code = ?', ('1050',))
+            debit_id = cursor.fetchone()['id']
+
+        if ('total_purchase_price' in data or 'payment_method' in data
+                or 'expense_account_id' in data or 'purchase_type' in data):
             new_price = float(data['total_purchase_price']) if 'total_purchase_price' in data else None
             if new_price is not None and new_price < 0:
                 conn.close()
@@ -4469,21 +4596,23 @@ def update_inventory_purchase(purchase_id):
                     new_amount_cents = int(round(new_price * 100))
                 else:
                     new_amount_cents = entry['amount']
-                desc = (f"Inventory purchase | seller: {updated_purchase['seller_name']} | "
+                desc = (f"{'Expense' if purchase_type == 'expense' else 'Inventory'} purchase | "
+                        f"seller: {updated_purchase['seller_name']} | "
                         f"contact: {updated_purchase['seller_contact'] or ''} | "
-                        f"amount: {new_amount_cents / 100.0:.2f} | desc: {updated_purchase['description'] or ''}")
+                        f"amount: {new_amount_cents / 100.0:.2f} | "
+                        f"desc: {updated_purchase['description'] or ''}")
                 cursor.execute('''
                     UPDATE journal_entries_simple 
-                    SET amount = ?, post_from = ?, description = ?
+                    SET amount = ?, post_from = ?, post_to = ?, description = ?
                     WHERE id = ?
-                ''', (new_amount_cents, credit_id, desc, entry['id']))
+                ''', (new_amount_cents, credit_id, debit_id, desc, entry['id']))
             elif new_price is not None and new_price > 0:
                 new_amount_cents = int(round(new_price * 100))
-                cursor.execute('SELECT id FROM accounts WHERE code = ?', ('1050',))
-                inventory = cursor.fetchone()
-                desc = (f"Inventory purchase | seller: {updated_purchase['seller_name']} | "
+                desc = (f"{'Expense' if purchase_type == 'expense' else 'Inventory'} purchase | "
+                        f"seller: {updated_purchase['seller_name']} | "
                         f"contact: {updated_purchase['seller_contact'] or ''} | "
-                        f"amount: {new_price:.2f} | desc: {updated_purchase['description'] or ''}")
+                        f"amount: {new_price:.2f} | "
+                        f"desc: {updated_purchase['description'] or ''}")
                 cursor.execute('''
                     INSERT INTO journal_entries_simple (
                         transaction_date, description, source_type, source_id,
@@ -4495,7 +4624,7 @@ def update_inventory_purchase(purchase_id):
                     'purchase',
                     str(purchase_id),
                     credit_id,
-                    inventory['id'],
+                    debit_id,
                     new_amount_cents
                 ))
 
@@ -4507,7 +4636,8 @@ def update_inventory_purchase(purchase_id):
         cursor.execute('''
             SELECT 
                 id, seller_name, seller_contact, description, 
-                bill_of_sale_path, payment_method,
+                bill_of_sale_path, payment_method, purchase_type,
+                expense_account_id,
                 created_at, updated_at,
                 COALESCE(
                     (SELECT amount / 100.0 
@@ -4534,6 +4664,8 @@ def update_inventory_purchase(purchase_id):
                 'description': updated_purchase['description'] or '',
                 'bill_of_sale_path': updated_purchase['bill_of_sale_path'],
                 'payment_method': updated_purchase['payment_method'] or 'cash',
+                'purchase_type': updated_purchase['purchase_type'] or 'inventory',
+                'expense_account_id': updated_purchase['expense_account_id'],
                 'total_purchase_price': float(updated_purchase['total_purchase_price'] or 0),
                 'created_at': updated_purchase['created_at'],
                 'updated_at': updated_purchase['updated_at']
