@@ -252,179 +252,6 @@
         labelEl.textContent = `${selectedIds.length} Formats`;
     }
 
-    // ===== MODAL =====
-    window.openRecordModal = function (record) {
-        const price = parseFloat(record.store_price) || 0;
-        const inStock = record.status_id === 2 || record.status_id === 1;
-        const imageUrl = record.image_url || '';
-        const condition = getConditionDisplay(record);
-        const locationDisplay = getLocationDisplay(record);
-        const locationIndex = record.location_index || '';
-        const lastSeen = record.last_seen ? new Date(record.last_seen).toLocaleString('en-US', {
-            year: 'numeric',
-            month: 'short',
-            day: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit'
-        }) : 'Never';
-
-        const modal = document.createElement('div');
-        modal.id = 'recordModal';
-        modal.style.cssText = `
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: rgba(0,0,0,0.8);
-            z-index: 10000;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            animation: fadeIn 0.3s ease;
-        `;
-
-        const recordData = JSON.stringify(record).replace(/"/g, '&quot;');
-
-        let locationLine = '';
-        if (locationDisplay) {
-            locationLine = locationIndex ? `📍 ${locationDisplay} (#${locationIndex})` : `📍 ${locationDisplay}`;
-        }
-
-        modal.innerHTML = `
-            <div style="background: white; border-radius: 16px; max-width: 500px; width: 90%; max-height: 90vh; overflow-y: auto; padding: 30px; box-shadow: 0 20px 60px rgba(0,0,0,0.3);">
-                <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 20px;">
-                    <h2 style="margin: 0; color: #333; font-size: 24px;">${record.artist || 'Unknown Artist'}</h2>
-                    <button onclick="closeRecordModal()" style="background: none; border: none; font-size: 28px; cursor: pointer; color: #999; padding: 0 8px;">&times;</button>
-                </div>
-
-                <div style="display: flex; gap: 20px; margin-bottom: 20px;">
-                    <div style="flex: 0 0 120px; height: 120px; background: #f5f5f5; border-radius: 8px; display: flex; align-items: center; justify-content: center; overflow: hidden;">
-                        ${imageUrl ?
-                `<img src="${imageUrl}" style="width: 100%; height: 100%; object-fit: cover;">` :
-                `<span style="font-size: 40px; color: #ddd;">🎵</span>`
-            }
-                    </div>
-                    <div style="flex: 1;">
-                        <div style="font-size: 18px; font-weight: bold; color: #333;">${record.title || 'Untitled'}</div>
-                        <div style="color: #666; margin: 4px 0;">${condition}</div>
-                        <div style="color: #666; font-size: 14px;">${record.format_name || 'Unknown Format'}</div>
-                        ${locationLine ? `<div style="color: #888; font-size: 12px; margin-top: 4px;">${locationLine}</div>` : ''}
-                        ${record.last_seen ? `<div style="color: #888; font-size: 11px; margin-top: 2px;">Last seen: ${lastSeen}</div>` : ''}
-                    </div>
-                </div>
-
-                <div style="border-top: 1px solid #eee; padding-top: 20px;">
-                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-                        <span style="font-size: 18px; color: #666;">Price</span>
-                        <span style="font-size: 28px; font-weight: bold; color: #ff6b6b;">$${price.toFixed(2)}</span>
-                    </div>
-
-                    ${inStock ? `
-                        <button onclick="window.addRecordToCartDirect(${recordData})" 
-                                style="width: 100%; padding: 14px; background: #ff6b6b; color: white; border: none; border-radius: 30px; font-size: 16px; font-weight: 600; cursor: pointer; transition: all 0.3s;">
-                            <i class="fas fa-shopping-cart"></i> Add to Cart
-                        </button>
-                    ` : `
-                        <button disabled style="width: 100%; padding: 14px; background: #ccc; color: #666; border: none; border-radius: 30px; font-size: 16px; font-weight: 600; cursor: not-allowed;">
-                            Out of Stock
-                        </button>
-                    `}
-                </div>
-            </div>
-        `;
-
-        document.body.appendChild(modal);
-
-        modal.addEventListener('click', function (e) {
-            if (e.target === modal) closeRecordModal();
-        });
-
-        const escHandler = function (e) {
-            if (e.key === 'Escape') {
-                closeRecordModal();
-                document.removeEventListener('keydown', escHandler);
-            }
-        };
-        document.addEventListener('keydown', escHandler);
-    };
-
-    window.closeRecordModal = function () {
-        const modal = document.getElementById('recordModal');
-        if (modal) modal.remove();
-    };
-
-    // ===== ADD TO CART =====
-    window.addRecordToCartDirect = function (record) {
-        console.log('🛒 addRecordToCartDirect called with record:', record);
-
-        if (!window.cart) {
-            console.error('Cart not initialized');
-            if (typeof window.showToast === 'function') {
-                window.showToast('❌ Cart not initialized. Please refresh the page.', 'error');
-            } else {
-                alert('Cart not initialized. Please refresh the page.');
-            }
-            return;
-        }
-
-        const price = parseFloat(record.store_price) || 0;
-        if (price <= 0) {
-            if (typeof window.showToast === 'function') {
-                window.showToast('⚠️ This record has no price set.', 'warning');
-            }
-            return;
-        }
-
-        const items = window.cart.getItems();
-        const exists = items.some(item =>
-            item.type === 'record' &&
-            (item.original_id === record.id ||
-                (item.barcode && record.barcode && item.barcode === record.barcode))
-        );
-
-        if (exists) {
-            if (typeof window.showToast === 'function') {
-                window.showToast(`⚠️ "${record.artist} - ${record.title}" is already in your cart.`, 'warning');
-            }
-            closeRecordModal();
-            return;
-        }
-
-        const item = {
-            id: 'record_' + record.id + '_' + Date.now(),
-            type: 'record',
-            title: record.title || 'Unknown Title',
-            artist: record.artist || 'Unknown Artist',
-            price: price,
-            quantity: 1,
-            condition: record.sleeve_condition_name || record.condition || 'Unknown',
-            barcode: record.barcode || '',
-            catalog_number: record.catalog_number || '',
-            original_id: record.id,
-            image_url: record.image_url || ''
-        };
-
-        window.cart.addItem(item);
-        console.log('✅ Added to cart:', item);
-
-        if (typeof window.renderCart === 'function') window.renderCart();
-        if (typeof window.updateCartBadge === 'function') window.updateCartBadge();
-
-        closeRecordModal();
-
-        if (typeof window.showToast === 'function') {
-            window.showToast(`✅ Added "${record.artist} - ${record.title}" to cart!`, 'success');
-        } else {
-            alert(`Added "${record.artist} - ${record.title}" to cart!`);
-        }
-    };
-
-    window.addRecordToCart = function (record) {
-        console.warn('⚠️ addRecordToCart is deprecated. Use addRecordToCartDirect instead.');
-        window.addRecordToCartDirect(record);
-    };
-
     // ===== TOAST =====
     function showToast(message, type) {
         const existing = document.querySelector('.shop-toast');
@@ -465,7 +292,7 @@
     window.showToast = showToast;
 
     // ============================================================================
-    // ORDER FORM (folded in from order.js)
+    // ORDER FORM
     // ============================================================================
     window.createOrder = async function () {
         const contactEl = document.getElementById('orderContact');
@@ -537,7 +364,7 @@
     };
 
     // ============================================================================
-    // ALERTS FORM (folded in from alerts.js)
+    // ALERTS FORM
     // ============================================================================
     window.createAlert = async function () {
         const emailEl = document.getElementById('alertEmail');
@@ -596,7 +423,7 @@
     };
 
     // ============================================================================
-    // RECORDS COMPONENT (folded in from records.js)
+    // RECORDS COMPONENT
     // ============================================================================
     window.RecordsComponent = class RecordsComponent {
         constructor(config) {
@@ -617,7 +444,6 @@
                 badgeColor: config.badgeColor || '#ff6b6b',
                 buttonColor: config.buttonColor || '#ff6b6b',
                 buttonTextColor: config.buttonTextColor || 'white',
-                onAddToCart: config.onAddToCart || null,
                 idPrefix: config.idPrefix || 'records',
                 searchInputId: config.searchInputId || null,
                 showCondition: config.showCondition || false,
@@ -759,7 +585,6 @@
             this.applyFilters();
         }
 
-        // ===== TILE SWITCHING (All / New / New Arrivals (used)) =====
         setTile(tileKey) {
             const cfg = TILE_CONFIG[tileKey];
             if (!cfg) return;
@@ -772,7 +597,6 @@
             this.config.buttonTextColor = cfg.buttonTextColor;
             this.config.title = cfg.title;
 
-            // Rebuild genre + format dropdowns for the new location scope
             const genreSelectId = `${this.config.idPrefix}GenreSelect`;
             if (document.getElementById(genreSelectId)) {
                 populateGenreDropdown(genreSelectId, this.selectedGenreId, this.config.locationIds, this.config.statusId);
@@ -879,7 +703,6 @@
                 pageData.forEach(record => {
                     const price = parseFloat(record.store_price) || 0;
                     const imageUrl = record.image_url || '';
-                    const recordData = JSON.stringify(record).replace(/"/g, '&quot;');
                     const condition = getConditionDisplay(record);
                     const locationDisplay = getLocationDisplay(record);
                     const locationIndex = record.location_index || '';
@@ -889,8 +712,7 @@
                     }
 
                     html += `
-                        <div style="background: #f8f8f8; border-radius: 8px; overflow: hidden; border: 2px solid ${this.config.borderColor}; padding: 12px; cursor: pointer; transition: all 0.3s; box-shadow: 0 2px 8px rgba(0,0,0,0.08);" 
-                             onclick="openRecordModal(${recordData})">
+                        <div style="background: #f8f8f8; border-radius: 8px; overflow: hidden; border: 2px solid ${this.config.borderColor}; padding: 12px; cursor: default; transition: all 0.3s; box-shadow: 0 2px 8px rgba(0,0,0,0.08);">
                             <div style="height: 120px; display: flex; align-items: center; justify-content: center; background: #e0e0e0; border-radius: 4px; margin-bottom: 8px; position: relative; overflow: hidden;">
                                 ${imageUrl ?
                         `<img src="${imageUrl}" style="width: 100%; height: 100%; object-fit: cover;" onerror="this.style.display='none'; this.parentElement.innerHTML='<span style=\\'font-size: 40px; color: #bbb;\\'>🎵</span>';">` :
@@ -989,12 +811,10 @@
 
         if (!catalogEl || !orderPanel || !alertsPanel) return;
 
-        // Hide all
         catalogEl.style.display = 'none';
         orderPanel.style.display = 'none';
         alertsPanel.style.display = 'none';
 
-        // Filter row visible only in records mode
         if (filterRowEl) filterRowEl.style.display = (mode === 'records') ? 'flex' : 'none';
 
         if (mode === 'records') {
@@ -1005,7 +825,6 @@
             alertsPanel.style.display = 'block';
         }
 
-        // Highlight the active mode button
         const modeBtns = document.querySelectorAll('.shop-mode-btn');
         modeBtns.forEach(btn => {
             const key = btn.getAttribute('data-mode');
@@ -1042,33 +861,10 @@
             formatIds: null,
             maxPrice: null,
             showCondition: true,
-            showLocation: true,
-            onAddToCart: function (record) {
-                if (window.cart) {
-                    const price = parseFloat(record.store_price) || 0;
-                    const item = {
-                        id: record.id,
-                        type: 'record',
-                        title: record.artist + ' - ' + record.title,
-                        price: price,
-                        quantity: 1,
-                        artist: record.artist,
-                        condition: record.condition || 'Unknown',
-                        barcode: record.barcode || '',
-                        catalog_number: record.catalog_number || '',
-                        original_id: record.id
-                    };
-                    window.cart.addItem(item);
-
-                    if (typeof updateCartUI === 'function') updateCartUI();
-                    if (typeof closeRecordModal === 'function') closeRecordModal();
-                    showToast('✅ Added to cart: ' + record.artist + ' - ' + record.title);
-                }
-            }
+            showLocation: true
         });
         window.shopComponent.init();
 
-        // Wire up View tile buttons
         const tileContainer = document.getElementById('shopTileFilter');
         if (tileContainer) {
             const buttons = tileContainer.querySelectorAll('.shop-tile-btn');
@@ -1096,17 +892,14 @@
             applyActiveStyles('all');
         }
 
-        // Wire up Order / Subscribe action buttons
         const modeBtns = document.querySelectorAll('.shop-mode-btn');
         modeBtns.forEach(btn => {
             btn.addEventListener('click', () => {
                 const mode = btn.getAttribute('data-mode');
-                // Toggle: clicking active mode returns to records
                 window.shopSetMode(currentMode === mode ? 'records' : mode);
             });
         });
 
-        // Start in records mode
         window.shopSetMode('records');
     }
 
@@ -1143,7 +936,6 @@
             window.shopComponent.setFormats([]);
             window.shopComponent.setMaxPrice(null);
 
-            // Reset View to All
             const tileContainer = document.getElementById('shopTileFilter');
             if (tileContainer) {
                 const allBtn = tileContainer.querySelector('[data-tile="all"]');
@@ -1155,7 +947,7 @@
     window.shopSearch = function () { if (window.shopComponent) window.shopComponent.performSearch(); };
     window.shopClearSearch = function () { if (window.shopComponent) window.shopComponent.clearSearch(); };
 
-    // ===== LEGACY ALIASES (kept safe for older references) =====
+    // ===== LEGACY ALIASES =====
     window.newSearch = function () { if (window.shopComponent) window.shopComponent.performSearch(); };
     window.newClearSearch = function () { if (window.shopComponent) window.shopComponent.clearSearch(); };
     window.newArrivalsSearch = function () { if (window.shopComponent) window.shopComponent.performSearch(); };
@@ -1169,7 +961,6 @@
     window.newClearGenreFilter = function () { window.shopClearFilters(); };
     window.newArrivalsClearFilters = function () { window.shopClearFilters(); };
 
-    // No-op init aliases so app.js INIT_MAP entries don't error if still present
     window.initOrder = function () { console.log('Order (merged into shop) init no-op'); };
     window.initAlerts = function () { console.log('Alerts (merged into shop) init no-op'); };
 
