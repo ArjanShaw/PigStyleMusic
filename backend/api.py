@@ -5355,7 +5355,6 @@ def get_genres():
     conn.close()
     return jsonify({'status': 'success', 'genres': [dict(g) for g in genres]})
 
-
 @app.route('/api/discogs/search', methods=['GET'])
 def discogs_search_proxy():
     search_term = request.args.get('q', '')
@@ -5425,7 +5424,17 @@ def discogs_search_proxy():
         
         format_list = item.get('format', [])
         format_str = format_list[0] if format_list else ''
-        
+
+        # Normalize barcode: Discogs returns a list of strings, sometimes with
+        # hyphens/spaces. Produce a digits-only string, zero-padded to 12 if
+        # it's 11 digits (UPC-A leading zero dropped). Empty string if none.
+        barcode_raw = item.get('barcode')
+        if isinstance(barcode_raw, list):
+            barcode_raw = barcode_raw[0] if barcode_raw else ''
+        barcode_digits = ''.join(ch for ch in str(barcode_raw or '') if ch.isdigit())
+        if barcode_digits and len(barcode_digits) == 11:
+            barcode_digits = '0' + barcode_digits
+
         results.append({
             'artist': artist,
             'title': title,
@@ -5437,11 +5446,10 @@ def discogs_search_proxy():
             'image_url': item.get('thumb', ''),
             'catalog_number': item.get('catno', ''),
             'discogs_id': item.get('id'),
-            'barcode': item.get('barcode', [''])[0] if item.get('barcode') else ''
+            'barcode': barcode_digits
         })
     
     return jsonify({'status': 'success', 'results': results, 'count': len(results)})
-  
 
 # ==================== COMMISSION RATE ENDPOINT ====================
 
@@ -17647,40 +17655,43 @@ def serve_ebay_image(filename):
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
 
-# ==================== AENT FTP PRICE LOOKUP (STATELESS) ====================
-
-FTP_HOST = os.environ.get('FTP_HOST', 'ftp.aent.com')
-FTP_USER = os.environ.get('FTP_USER', 'ajrsha')
-FTP_PASS = os.environ.get('FTP_PASS', '')
-FTP_PORT = int(os.environ.get('FTP_PORT', 21))
-
-
 @app.route('/api/aent/price', methods=['GET'])
 def aent_price():
     """
-    Look up the AENT price for a catalog number by reading the newest
+    Look up the AENT price by UPC or catalog number by reading the newest
     dlyprda*.tab directly from FTP on each request.
 
-    File layout (tab-delimited, 28 columns, no header):
-        col 1  = catalog number   (e.g. "BBNY9.1")
-        col 5  = artist
-        col 6  = title
-        col 11 = wholesale/cost price
-        col 12 = retail/list price
-        col 13 = UPC
+    Query params (at least one required):
+        upc    - zero-stripped UPC (preferred; matches col 13)
+        catno  - catalog number (col 1); tries exact then catno + '.1'
 
-    Query params:
-        catno  - catalog number (exact match, e.g. BBNY9.1)
-    Returns:
-        {status, query, source_file, count, results:[...]}
+    Response:
+        200 {status:'success', count:0, results:[], note:'no match'} when
+            nothing matches — this is legitimate, not an error.
+        500 {status:'error', error:'...'} on any real failure (FTP down,
+            parse error, etc.) — never silently.
     """
     catno = (request.args.get('catno') or '').strip()
+    upc_raw = (request.args.get('upc') or '').strip()
 
-    if not catno:
-        return jsonify({'status': 'error', 'error': 'catno required'}), 400
+    if not catno and not upc_raw:
+        return jsonify({'status': 'error', 'error': 'upc or catno required'}), 400
 
     if not FTP_PASS:
         return jsonify({'status': 'error', 'error': 'FTP_PASS not configured'}), 500
+
+    # Normalize UPC: digits only, then try 12 and 13-digit forms
+    upc_candidates = []
+    if upc_raw:
+        digits = ''.join(ch for ch in upc_raw if ch.isdigit())
+        if digits:
+            upc_candidates.append(digits)
+            if len(digits) == 11:
+                upc_candidates.append('0' + digits)
+            if len(digits) == 13:
+                upc_candidates.append(digits[1:])
+            if len(digits) == 12:
+                upc_candidates.append('0' + digits)
 
     try:
         import re
@@ -17704,11 +17715,10 @@ def aent_price():
                 key=_suffix
             )
             if not a_files:
-                return jsonify({'status': 'error', 'error': 'No dlyprda*.tab files found in /datadist'}), 404
+                return jsonify({'status': 'error', 'error': 'No dlyprda*.tab files found in /datadist'}), 500
 
             fname = a_files[-1]
 
-            # --- download into memory ---
             buf = io.BytesIO()
             ftp.retrbinary(f'RETR /datadist/{fname}', buf.write)
             raw = buf.getvalue()
@@ -17718,7 +17728,7 @@ def aent_price():
             except Exception:
                 pass
 
-        # --- parse tab-delimited rows, keep exact catno match ---
+        # --- parse tab-delimited rows ---
         text = raw.decode('utf-8', errors='replace')
         lines = text.splitlines()
 
@@ -17740,6 +17750,20 @@ def aent_price():
             except ValueError:
                 return None
 
+        def _row_match(parts):
+            """Return True if this row matches the requested UPC or catno."""
+            if upc_candidates and UPC_IDX < len(parts):
+                row_upc = ''.join(ch for ch in parts[UPC_IDX].strip() if ch.isdigit())
+                if row_upc in upc_candidates:
+                    return True
+            if catno and CAT_IDX < len(parts):
+                row_cat = parts[CAT_IDX].strip()
+                if row_cat == catno:
+                    return True
+                if not catno.endswith('.1') and row_cat == catno + '.1':
+                    return True
+            return False
+
         results = []
         for ln in lines:
             if not ln:
@@ -17747,7 +17771,7 @@ def aent_price():
             parts = ln.split('\t')
             if len(parts) <= CAT_IDX:
                 continue
-            if parts[CAT_IDX].strip() != catno:
+            if not _row_match(parts):
                 continue
 
             wholesale = _num(parts, WHOLESALE_IDX)
@@ -17764,19 +17788,22 @@ def aent_price():
                 'retail_cents': int(round(retail * 100)) if retail is not None else None,
                 'source_file': fname,
             })
+            if len(results) >= 5:
+                break
 
         return jsonify({
             'status': 'success',
-            'query': {'catno': catno},
+            'query': {'catno': catno or None, 'upc': upc_raw or None},
             'source_file': fname,
             'count': len(results),
             'results': results,
+            'note': None if results else 'no match',
         })
 
     except _socket.timeout:
-        return jsonify({'status': 'error', 'error': 'FTP connection timed out'}), 504
+        return jsonify({'status': 'error', 'error': 'FTP connection timed out'}), 500
     except error_perm as e:
-        return jsonify({'status': 'error', 'error': f'FTP auth/path error: {e}'}), 400
+        return jsonify({'status': 'error', 'error': f'FTP auth/path error: {e}'}), 500
     except Exception as e:
         app.logger.error(f"aent price lookup error: {e}")
         app.logger.error(traceback.format_exc())
