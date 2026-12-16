@@ -56,6 +56,16 @@ from plaid.model.link_token_create_request_user import LinkTokenCreateRequestUse
 from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchangeRequest
 from flask import send_from_directory
 
+from ftplib import FTP, error_perm
+import socket as _socket
+import zipfile
+
+
+FTP_HOST = os.environ.get('FTP_HOST', 'ftp.aent.com')
+FTP_USER = os.environ.get('FTP_USER', 'ajrsha')
+FTP_PASS = os.environ.get('FTP_PASS', '')
+FTP_PORT = int(os.environ.get('FTP_PORT', 21))
+
 
 app = Flask(__name__, 
             static_folder='static',
@@ -17635,6 +17645,143 @@ def serve_ebay_image(filename):
         app.logger.error(f'Discogs bulk list error: {str(e)}')
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
+
+
+# ==================== AENT FTP PRICE LOOKUP (STATELESS) ====================
+
+FTP_HOST = os.environ.get('FTP_HOST', 'ftp.aent.com')
+FTP_USER = os.environ.get('FTP_USER', 'ajrsha')
+FTP_PASS = os.environ.get('FTP_PASS', '')
+FTP_PORT = int(os.environ.get('FTP_PORT', 21))
+
+
+@app.route('/api/aent/price', methods=['GET'])
+def aent_price():
+    """
+    Look up the AENT price for a catalog number by reading the newest
+    dlyprda*.tab directly from FTP on each request.
+
+    File layout (tab-delimited, 28 columns, no header):
+        col 1  = catalog number   (e.g. "BBNY9.1")
+        col 5  = artist
+        col 6  = title
+        col 11 = wholesale/cost price
+        col 12 = retail/list price
+        col 13 = UPC
+
+    Query params:
+        catno  - catalog number (exact match, e.g. BBNY9.1)
+    Returns:
+        {status, query, source_file, count, results:[...]}
+    """
+    catno = (request.args.get('catno') or '').strip()
+
+    if not catno:
+        return jsonify({'status': 'error', 'error': 'catno required'}), 400
+
+    if not FTP_PASS:
+        return jsonify({'status': 'error', 'error': 'FTP_PASS not configured'}), 500
+
+    try:
+        import re
+
+        # --- open FTP, find newest dlyprda*.tab ---
+        ftp = FTP()
+        ftp.connect(FTP_HOST, FTP_PORT, timeout=60)
+        ftp.login(FTP_USER, FTP_PASS)
+        ftp.set_pasv(True)
+
+        try:
+            ftp.cwd('/datadist')
+            names = ftp.nlst()
+
+            def _suffix(n):
+                m = re.search(r'(\d+)\.tab$', n)
+                return int(m.group(1)) if m else -1
+
+            a_files = sorted(
+                [n for n in names if n.startswith('dlyprda') and n.endswith('.tab')],
+                key=_suffix
+            )
+            if not a_files:
+                return jsonify({'status': 'error', 'error': 'No dlyprda*.tab files found in /datadist'}), 404
+
+            fname = a_files[-1]
+
+            # --- download into memory ---
+            buf = io.BytesIO()
+            ftp.retrbinary(f'RETR /datadist/{fname}', buf.write)
+            raw = buf.getvalue()
+        finally:
+            try:
+                ftp.quit()
+            except Exception:
+                pass
+
+        # --- parse tab-delimited rows, keep exact catno match ---
+        text = raw.decode('utf-8', errors='replace')
+        lines = text.splitlines()
+
+        CAT_IDX = 1
+        ARTIST_IDX = 5
+        TITLE_IDX = 6
+        WHOLESALE_IDX = 11
+        RETAIL_IDX = 12
+        UPC_IDX = 13
+
+        def _num(parts, idx):
+            if idx >= len(parts):
+                return None
+            v = parts[idx].replace('$', '').replace(',', '').strip()
+            if not v:
+                return None
+            try:
+                return float(v)
+            except ValueError:
+                return None
+
+        results = []
+        for ln in lines:
+            if not ln:
+                continue
+            parts = ln.split('\t')
+            if len(parts) <= CAT_IDX:
+                continue
+            if parts[CAT_IDX].strip() != catno:
+                continue
+
+            wholesale = _num(parts, WHOLESALE_IDX)
+            retail = _num(parts, RETAIL_IDX)
+
+            results.append({
+                'catno': parts[CAT_IDX].strip(),
+                'artist': parts[ARTIST_IDX].strip() if ARTIST_IDX < len(parts) else None,
+                'title': parts[TITLE_IDX].strip() if TITLE_IDX < len(parts) else None,
+                'upc': parts[UPC_IDX].strip() if UPC_IDX < len(parts) else None,
+                'wholesale': round(wholesale, 2) if wholesale is not None else None,
+                'wholesale_cents': int(round(wholesale * 100)) if wholesale is not None else None,
+                'retail': round(retail, 2) if retail is not None else None,
+                'retail_cents': int(round(retail * 100)) if retail is not None else None,
+                'source_file': fname,
+            })
+
+        return jsonify({
+            'status': 'success',
+            'query': {'catno': catno},
+            'source_file': fname,
+            'count': len(results),
+            'results': results,
+        })
+
+    except _socket.timeout:
+        return jsonify({'status': 'error', 'error': 'FTP connection timed out'}), 504
+    except error_perm as e:
+        return jsonify({'status': 'error', 'error': f'FTP auth/path error: {e}'}), 400
+    except Exception as e:
+        app.logger.error(f"aent price lookup error: {e}")
+        app.logger.error(traceback.format_exc())
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
 
 if __name__ == '__main__': 
     app.run(debug=True, port=5000)
