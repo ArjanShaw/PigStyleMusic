@@ -18,6 +18,153 @@
 
     const RECENT_LIMIT = 20;
 
+    // Records that were added with "propose price" ON and are waiting
+    // for the user to set both sleeve + disc conditions manually.
+    // recordId -> true
+    const pendingPriceLookup = new Set();
+
+    // ==================== PRICE SCALING ====================
+    // Interpretation A: 6 tiers (Poor/Fair → Mint), 20% to 100% of new price,
+    // 16 percentage points per tier.
+    // tier index 0 = Poor/Fair (20%), 5 = Mint (100%).
+    const PRICE_TIERS = {
+        'poor':          0,
+        'fair':          0,
+        'good':          1,
+        'good plus':     1,
+        'good+':         1,
+        'very good':     2,
+        'vg':            2,
+        'very good plus': 3,
+        'vg+':           3,
+        'near mint':     4,
+        'nm':            4,
+        'mint':          5,
+        'm':             5,
+    };
+    const TIER_PCTS = [20, 36, 52, 68, 84, 100];
+
+    function tierForCondition(cond) {
+        if (!cond) return null;
+        // Prefer quality_index if your DB provides it (assumed 0..5 or similar)
+        if (cond.quality_index !== undefined && cond.quality_index !== null) {
+            const qi = Number(cond.quality_index);
+            if (!Number.isNaN(qi) && qi >= 0 && qi <= 5) {
+                return Math.round(qi);
+            }
+        }
+        const names = [cond.condition_name, cond.display_name]
+            .filter(Boolean)
+            .map(s => String(s).toLowerCase().trim());
+        for (const n of names) {
+            if (PRICE_TIERS[n] !== undefined) return PRICE_TIERS[n];
+            // try partial
+            for (const key of Object.keys(PRICE_TIERS)) {
+                if (n.includes(key)) return PRICE_TIERS[key];
+            }
+        }
+        return null;
+    }
+
+    // A record's effective tier = worse (lower) of sleeve/disc.
+    // Price is derived from the LOWER of the two conditions.
+    function effectiveTier(sleeveId, discId) {
+        if (!sleeveId || !discId) return null;
+        const sleeve = conditions.find(c => String(c.id) === String(sleeveId));
+        const disc = conditions.find(c => String(c.id) === String(discId));
+        const ts = tierForCondition(sleeve);
+        const td = tierForCondition(disc);
+        if (ts === null || td === null) return null;
+        return Math.min(ts, td);
+    }
+
+    function computeProposedPrice(newPrice, tier) {
+        if (newPrice === null || newPrice === undefined || tier === null) return null;
+        const pct = TIER_PCTS[tier];
+        if (pct === undefined) return null;
+        return Math.round((Number(newPrice) * pct) / 100 * 100) / 100;
+    }
+
+    // ==================== AENT LOOKUP ====================
+
+    // Try exact catno, then catno + '.1' (AENT stores label catno with .1 suffix)
+    async function fetchAentRetailPrice(catno) {
+        if (!catno) return null;
+        const tries = [catno];
+        if (!/\.\d+$/.test(catno)) tries.push(catno + '.1');
+
+        for (const term of tries) {
+            try {
+                const resp = await fetch(
+                    `${API_BASE}/api/aent/price?catno=${encodeURIComponent(term)}`,
+                    { credentials: 'include', headers: { 'Content-Type': 'application/json' } }
+                );
+                if (!resp.ok) continue;
+                const data = await resp.json();
+                if (data.status === 'success' && data.results && data.results.length > 0) {
+                    const r = data.results[0];
+                    // Use retail (list price) as "new price"
+                    if (r.retail !== null && r.retail !== undefined) return Number(r.retail);
+                }
+            } catch (err) {
+                console.warn('AENT lookup error for', term, err);
+            }
+        }
+        return null;
+    }
+
+    // Attempt to compute + save a proposed price for a recent record.
+    // Returns true if a price was written, false otherwise.
+    async function tryProposePriceForRecord(recordId) {
+        const rec = recentRecords.find(r => r.id === recordId);
+        if (!rec) return false;
+
+        const tier = effectiveTier(rec.condition_sleeve_id, rec.condition_disc_id);
+        if (tier === null) {
+            // Conditions not complete yet — leave pending
+            pendingPriceLookup.add(recordId);
+            return false;
+        }
+
+        const newPrice = await fetchAentRetailPrice(rec.catalog_number);
+        if (newPrice === null) {
+            pendingPriceLookup.delete(recordId);
+            showStatus(`No AENT match for catalog "${rec.catalog_number || '—'}" — price left blank`, 'warning');
+            return false;
+        }
+
+        const proposed = computeProposedPrice(newPrice, tier);
+        if (proposed === null) {
+            pendingPriceLookup.delete(recordId);
+            return false;
+        }
+
+        // Write to store_price
+        try {
+            const resp = await fetch(`${API_BASE}/records/${recordId}`, {
+                method: 'PUT',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ store_price: proposed })
+            });
+            const result = await resp.json();
+            if (result.status === 'success') {
+                rec.store_price = proposed;
+                pendingPriceLookup.delete(recordId);
+                renderRecent();
+                showStatus(
+                    `💰 Proposed price for #${recordId}: $${proposed.toFixed(2)} ` +
+                    `(AENT new $${newPrice.toFixed(2)} × ${TIER_PCTS[tier]}%)`,
+                    'success'
+                );
+                return true;
+            }
+        } catch (err) {
+            console.error('Error saving proposed price:', err);
+        }
+        return false;
+    }
+
     // ==================== LOADERS ====================
 
     async function loadPurchases() {
@@ -161,13 +308,16 @@
         }
 
         const rows = recentRecords.map(rec => {
-            // ✅ null/undefined price renders as blank, not "0.00"
             const price = (rec.store_price !== null && rec.store_price !== undefined)
                 ? Number(rec.store_price).toFixed(2)
                 : '';
+            const pending = pendingPriceLookup.has(rec.id);
+            const pendingBadge = pending
+                ? `<span style="color:#856404;background:#fff3cd;font-size:10px;padding:1px 5px;border-radius:4px;margin-left:4px;" title="Waiting for sleeve + disc conditions">⌛</span>`
+                : '';
             return `
                 <tr data-record-id="${rec.id}" style="border-bottom: 1px solid #f5f5f5;">
-                    <td style="padding: 4px 6px; color: #999; font-size: 11px;">#${rec.id}</td>
+                    <td style="padding: 4px 6px; color: #999; font-size: 11px;">#${rec.id}${pendingBadge}</td>
                     <td style="padding: 4px 6px; max-width: 220px;">
                         <div style="font-weight: 600; color: #333; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
                             ${rec.artist || 'Unknown'}
@@ -236,10 +386,16 @@
         const container = document.getElementById('add-recent');
 
         container.querySelectorAll('.recent-sleeve').forEach(el => {
-            el.addEventListener('change', () => updateRecentField(el.dataset.id, 'condition_sleeve_id', el.value || null));
+            el.addEventListener('change', async () => {
+                await updateRecentField(el.dataset.id, 'condition_sleeve_id', el.value || null);
+                maybeProposePrice(el.dataset.id);
+            });
         });
         container.querySelectorAll('.recent-disc').forEach(el => {
-            el.addEventListener('change', () => updateRecentField(el.dataset.id, 'condition_disc_id', el.value || null));
+            el.addEventListener('change', async () => {
+                await updateRecentField(el.dataset.id, 'condition_disc_id', el.value || null);
+                maybeProposePrice(el.dataset.id);
+            });
         });
         container.querySelectorAll('.recent-consignor').forEach(el => {
             el.addEventListener('change', () => {
@@ -250,7 +406,6 @@
         container.querySelectorAll('.recent-price').forEach(el => {
             el.addEventListener('change', () => {
                 const v = el.value;
-                // ✅ empty string → null (clears the price)
                 updateRecentField(el.dataset.id, 'store_price', v === '' ? null : parseFloat(v));
             });
         });
@@ -259,11 +414,21 @@
         });
     }
 
+    // Called after a condition change on a recent row. If that row is
+    // awaiting a price lookup AND both conditions are now set, fire it.
+    async function maybeProposePrice(recordId) {
+        const idNum = parseInt(recordId, 10);
+        if (!pendingPriceLookup.has(idNum)) return;
+        const rec = recentRecords.find(r => r.id === idNum);
+        if (!rec) return;
+        if (!rec.condition_sleeve_id || !rec.condition_disc_id) return;
+        await tryProposePriceForRecord(idNum);
+    }
+
     async function updateRecentField(recordId, field, value) {
         const idNum = parseInt(recordId, 10);
         const body = {};
         if (field === 'store_price') {
-            // ✅ allow clearing to null; reject only genuine non-numbers
             if (value === null || value === undefined || value === '' || Number.isNaN(value)) {
                 body[field] = null;
             } else {
@@ -302,6 +467,7 @@
 
     async function deleteRecentRecord(recordId) {
         const idNum = parseInt(recordId, 10);
+        pendingPriceLookup.delete(idNum);
         const rec = recentRecords.find(r => r.id === idNum);
         const label = rec ? `#${idNum} (${rec.artist || 'Unknown'} - ${rec.title || ''})` : `#${idNum}`;
 
@@ -492,13 +658,16 @@
             return;
         }
 
+        const usePrevConditions = document.getElementById('add-use-prev-conditions')?.checked || false;
+        const proposePrice = document.getElementById('add-propose-price')?.checked || false;
+
         const template = recentRecords.length > 0 ? recentRecords[0] : null;
 
-        const sleeveId = template ? template.condition_sleeve_id : null;
-        const discId = template ? template.condition_disc_id : null;
-        // ✅ price no longer inherits from the last record; always starts null
+        // Conditions: only inherit when checkbox is checked; otherwise null.
+        const sleeveId = usePrevConditions && template ? template.condition_sleeve_id : null;
+        const discId = usePrevConditions && template ? template.condition_disc_id : null;
         const price = null;
-        const consignorId = template ? template.consignor_id : null;
+        const consignorId = usePrevConditions && template ? template.consignor_id : null;
 
         const searchFormatSelect = document.getElementById('add-search-format');
         const formatName = searchFormatSelect ? searchFormatSelect.value : '';
@@ -515,7 +684,7 @@
             discogs_genre_raw: record.genre_raw || '',
             condition_sleeve_id: sleeveId,
             condition_disc_id: discId,
-            store_price: price,            // ✅ always null
+            store_price: price,
             consignor_id: consignorId,
             format_id: formatId,
             batch_id: parseInt(purchaseId),
@@ -534,10 +703,11 @@
             const result = await response.json();
 
             if (result.status === 'success') {
-                const newId = result.record?.id ?? '(unknown)';
+                const newId = result.record?.id ?? null;
                 const releaseNote = record.discogs_id ? ` (Discogs #${record.discogs_id})` : ' (no release ID)';
-                showStatus(`✅ Added #${newId}: ${record.artist} - ${record.title}${releaseNote} (price unset)`, 'success');
+                showStatus(`✅ Added #${newId}: ${record.artist} - ${record.title}${releaseNote}`, 'success');
 
+                // Reset search UI
                 searchResults = [];
                 lastSearchTerm = '';
                 document.getElementById('add-results').innerHTML =
@@ -550,6 +720,24 @@
                 }, 100);
 
                 await loadRecentRecords();
+
+                // Price proposal handling
+                if (proposePrice && newId) {
+                    const newRec = recentRecords.find(r => r.id === newId);
+                    const hasBothConditions = newRec && newRec.condition_sleeve_id && newRec.condition_disc_id;
+                    if (hasBothConditions) {
+                        // Immediate lookup (inherited or already-set conditions)
+                        await tryProposePriceForRecord(newId);
+                    } else {
+                        // Defer until user sets both conditions in Recent Additions
+                        pendingPriceLookup.add(newId);
+                        renderRecent();
+                        showStatus(
+                            `⏳ #${newId} added — set both Sleeve and Disc conditions to get the AENT-proposed price`,
+                            'info'
+                        );
+                    }
+                }
 
                 const searchInput = document.getElementById('add-search-input');
                 if (searchInput) {
