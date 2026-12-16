@@ -67,6 +67,10 @@ FTP_PASS = os.environ.get('FTP_PASS', '')
 FTP_PORT = int(os.environ.get('FTP_PORT', 21))
 
 
+AENT_CATALOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'aent_catalog.tab')
+AENT_CATALOG_REMOTE = '/datadist/aecdata12.zip'
+AENT_CATALOG_MEMBER = 'aecprda12.tab'
+
 app = Flask(__name__, 
             static_folder='static',
             static_url_path='/static')
