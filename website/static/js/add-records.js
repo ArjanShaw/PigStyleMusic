@@ -18,16 +18,9 @@
 
     const RECENT_LIMIT = 20;
 
-    // Records awaiting an AENT price lookup (added with "propose price" ON
-    // but conditions not yet complete). recordId -> true.
     const pendingPriceLookup = new Set();
 
     // ==================== PRICE SCALING ====================
-    // d_condition: quality_index 0=Mint ... 7=Poor.
-    // Tier % of new price, indexed by quality_index:
-    //   0 Mint=100, 1 NM=89, 2 VG+=77, 3 VG=66,
-    //   4 G+=54,  5 G=43,  6 F=31,  7 P=20
-    // Linear from 100 to 20 over 7 steps, rounded to whole percent.
     const PRICE_PCT_BY_QUALITY_INDEX = [100, 89, 77, 66, 54, 43, 31, 20];
 
     function qualityIndexForCondition(cond) {
@@ -44,7 +37,6 @@
         return null;
     }
 
-    // Effective quality = WORSE (higher quality_index = lower grade) of sleeve/disc.
     function effectiveQualityIndex(sleeveId, discId) {
         if (!sleeveId || !discId) return null;
         const sleeve = conditions.find(c => String(c.id) === String(sleeveId));
@@ -64,11 +56,6 @@
 
     // ==================== AENT LOOKUP ====================
 
-    // Try UPC first, then catno, then catno + '.1'.
-    // Returns {price, reason, error}:
-    //   price  - number or null
-    //   reason - 'no match' | 'no identifiers' | 'lookup failed' | null
-    //   error  - error string or null
     async function fetchAentRetailPrice(catno, upc) {
         const attempts = [];
         if (upc) attempts.push({ label: `upc=${upc}`, url: `${API_BASE}/api/aent/price?upc=${encodeURIComponent(upc)}` });
@@ -85,6 +72,8 @@
         }
 
         let lastError = null;
+        let cacheNotLoaded = false;
+
         for (const a of attempts) {
             try {
                 console.log(`🔍 AENT lookup: GET ${a.url}`);
@@ -92,6 +81,17 @@
                     credentials: 'include',
                     headers: { 'Content-Type': 'application/json' }
                 });
+                if (resp.status === 409) {
+                    cacheNotLoaded = true;
+                    try {
+                        const body = await resp.json();
+                        lastError = body.error || 'AENT catalog cache not loaded';
+                    } catch (e) {
+                        lastError = 'AENT catalog cache not loaded';
+                    }
+                    console.error(`   ↳ ${lastError}`);
+                    break;
+                }
                 if (!resp.ok) {
                     let body = '';
                     try { body = JSON.stringify(await resp.json()); } catch (e) { body = await resp.text(); }
@@ -105,21 +105,23 @@
                     const r = data.results[0];
                     if (r.retail !== null && r.retail !== undefined) {
                         console.log(`   ✅ AENT retail for ${a.label}: $${r.retail}`);
-                        return { price: Number(r.retail), reason: null, error: null };
+                        return { price: Number(r.retail), reason: null, error: null, cacheNotLoaded: false };
                     }
                 }
-                // 200 but count: 0 → legitimate no match, keep trying next id
             } catch (err) {
                 lastError = err.message || String(err);
                 console.error(`   ↳ AENT lookup network error: ${lastError}`);
             }
         }
 
+        if (cacheNotLoaded) {
+            return { price: null, reason: 'cache not loaded', error: lastError, cacheNotLoaded: true };
+        }
         if (lastError) {
-            return { price: null, reason: 'lookup failed', error: lastError };
+            return { price: null, reason: 'lookup failed', error: lastError, cacheNotLoaded: false };
         }
         console.log(`❌ AENT: no match for ${catno || '?'} / ${upc || '?'}`);
-        return { price: null, reason: 'no match', error: null };
+        return { price: null, reason: 'no match', error: null, cacheNotLoaded: false };
     }
 
     async function tryProposePriceForRecord(recordId) {
@@ -146,6 +148,13 @@
         console.log(`   ↳ effective quality_index = ${qi} → ${PRICE_PCT_BY_QUALITY_INDEX[qi]}% of new`);
 
         const lookup = await fetchAentRetailPrice(rec.catalog_number, rec.barcode);
+
+        if (lookup.cacheNotLoaded) {
+            pendingPriceLookup.add(recordId);
+            renderRecent();
+            showStatus(`⚠️ AENT catalog not loaded — click "Refresh AENT Catalog" then try again`, 'warning', 10000);
+            return false;
+        }
 
         if (lookup.error) {
             pendingPriceLookup.add(recordId);
@@ -199,8 +208,6 @@
         }
     }
 
-    // Called after a condition change on a recent row. Fires the lookup if
-    // "Propose price" is checked and both sleeve + disc are set.
     async function maybeProposePrice(recordId) {
         const idNum = parseInt(recordId, 10);
         const proposeCheckbox = document.getElementById('add-propose-price');
@@ -211,6 +218,57 @@
         if (!pendingPriceLookup.has(idNum) && !proposeOn) return;
         await tryProposePriceForRecord(idNum);
     }
+
+    // ==================== AENT CATALOG REFRESH ====================
+
+    async function loadAentCatalogStatus() {
+        const el = document.getElementById('add-catalog-status');
+        if (!el) return;
+        try {
+            const resp = await fetch(`${API_BASE}/api/aent/status`, {
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' }
+            });
+            const data = await resp.json();
+            if (data.status === 'success' && data.catalog_cached) {
+                el.textContent = `catalog ${Math.round(data.size_bytes / (1024*1024))} MB, updated ${data.modified_at}`;
+                el.style.color = '#28a745';
+            } else {
+                el.textContent = 'catalog not loaded';
+                el.style.color = '#dc3545';
+            }
+        } catch (err) {
+            el.textContent = '';
+        }
+    }
+
+    window.addRefreshAentCatalog = async function() {
+        const btn = document.getElementById('add-refresh-catalog-btn');
+        const el = document.getElementById('add-catalog-status');
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Downloading…'; }
+        showStatus('⏳ Downloading AENT catalog (~1-3 min)…', 'info', 300000);
+
+        try {
+            const resp = await fetch(`${API_BASE}/api/aent/refresh-catalog`, {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' }
+            });
+            const data = await resp.json();
+            if (data.status === 'success') {
+                showStatus(`✅ AENT catalog refreshed (${Math.round(data.size_bytes / (1024*1024))} MB) at ${data.refreshed_at}`, 'success', 8000);
+                await loadAentCatalogStatus();
+            } else {
+                showStatus(`❌ Catalog refresh failed: ${data.error || 'unknown'}`, 'error', 10000);
+                if (el) { el.textContent = 'refresh failed'; el.style.color = '#dc3545'; }
+            }
+        } catch (err) {
+            console.error('Catalog refresh error:', err);
+            showStatus(`❌ Catalog refresh error: ${err.message}`, 'error', 10000);
+        } finally {
+            if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-cloud-download-alt"></i> Refresh AENT Catalog'; }
+        }
+    };
 
     // ==================== LOADERS ====================
 
@@ -491,8 +549,6 @@
                     else if (field === 'consignor_id') rec.consignor_id = body[field];
                     else rec[field] = body[field];
                 }
-                // Suppress "Updated" status for condition changes — a proposal
-                // message may follow and shouldn't be overwritten.
                 if (field === 'store_price') {
                     showStatus(`Updated #${idNum} price`, 'success');
                 } else if (field === 'consignor_id') {
@@ -839,6 +895,7 @@
         await loadFormats();
         loadPurchases();
         await loadRecentRecords();
+        loadAentCatalogStatus();
         bindSearchInput();
 
         const searchInput = document.getElementById('add-search-input');

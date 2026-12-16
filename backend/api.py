@@ -5451,6 +5451,78 @@ def discogs_search_proxy():
     
     return jsonify({'status': 'success', 'results': results, 'count': len(results)})
 
+
+@app.route('/api/aent/refresh-catalog', methods=['POST'])
+@login_required
+@role_required(['admin'])
+def aent_refresh_catalog():
+    """
+    Download the full AENT catalog archive from FTP and extract the
+    aecprda12.tab member to a local cache file. Admin only.
+
+    This is the slow operation (~1-3 min). It is triggered by the
+    "Refresh AENT Catalog" button in the Add Records UI.
+    """
+    if not FTP_PASS:
+        return jsonify({'status': 'error', 'error': 'FTP_PASS not configured'}), 500
+
+    try:
+        import zipfile
+
+        # --- download archive into memory ---
+        ftp = FTP()
+        ftp.connect(FTP_HOST, FTP_PORT, timeout=300)
+        ftp.login(FTP_USER, FTP_PASS)
+        ftp.set_pasv(True)
+
+        try:
+            buf = io.BytesIO()
+            ftp.retrbinary(f'RETR {AENT_CATALOG_REMOTE}', buf.write)
+            archive_bytes = buf.getvalue()
+        finally:
+            try:
+                ftp.quit()
+            except Exception:
+                pass
+
+        # --- extract the catalog member to disk ---
+        os.makedirs(os.path.dirname(AENT_CATALOG_FILE), exist_ok=True)
+        tmp_path = AENT_CATALOG_FILE + '.tmp'
+
+        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as z:
+            names = z.namelist()
+            if AENT_CATALOG_MEMBER not in names:
+                return jsonify({
+                    'status': 'error',
+                    'error': f'{AENT_CATALOG_MEMBER} not found in archive. Members: {names}'
+                }), 500
+            with z.open(AENT_CATALOG_MEMBER) as src, open(tmp_path, 'wb') as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+
+        os.replace(tmp_path, AENT_CATALOG_FILE)
+
+        size = os.path.getsize(AENT_CATALOG_FILE)
+        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        return jsonify({
+            'status': 'success',
+            'catalog_file': AENT_CATALOG_FILE,
+            'size_bytes': size,
+            'refreshed_at': now,
+        })
+
+    except _socket.timeout:
+        return jsonify({'status': 'error', 'error': 'FTP connection timed out during catalog download'}), 500
+    except error_perm as e:
+        return jsonify({'status': 'error', 'error': f'FTP auth/path error: {e}'}), 500
+    except Exception as e:
+        app.logger.error(f"aent catalog refresh error: {e}")
+        app.logger.error(traceback.format_exc())
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
 # ==================== COMMISSION RATE ENDPOINT ====================
 
 @app.route('/commission-rate', methods=['GET'])
@@ -17658,18 +17730,20 @@ def serve_ebay_image(filename):
 @app.route('/api/aent/price', methods=['GET'])
 def aent_price():
     """
-    Look up the AENT price by UPC or catalog number by reading the newest
-    dlyprda*.tab directly from FTP on each request.
+    Look up the AENT price by UPC or catalog number, reading from the
+    LOCAL catalog cache (data/aent_catalog.tab). No FTP call here — the
+    cache is refreshed separately via /api/aent/refresh-catalog.
 
     Query params (at least one required):
-        upc    - zero-stripped UPC (preferred; matches col 13)
-        catno  - catalog number (col 1); tries exact then catno + '.1'
+        upc    - UPC (digits only; 12-digit preferred; 11-digit accepted)
+        catno  - AENT catalog number (col 1); tries exact then catno + '.1'
 
     Response:
-        200 {status:'success', count:0, results:[], note:'no match'} when
-            nothing matches — this is legitimate, not an error.
-        500 {status:'error', error:'...'} on any real failure (FTP down,
-            parse error, etc.) — never silently.
+        200 {status:'success', count:0, results:[], note:'no match'}
+            when nothing matches — legitimate, not an error.
+        409 {status:'error', error:'catalog not loaded...'} when the local
+            cache file is missing — tells the user to hit Refresh.
+        500 on any real failure.
     """
     catno = (request.args.get('catno') or '').strip()
     upc_raw = (request.args.get('upc') or '').strip()
@@ -17677,61 +17751,31 @@ def aent_price():
     if not catno and not upc_raw:
         return jsonify({'status': 'error', 'error': 'upc or catno required'}), 400
 
-    if not FTP_PASS:
-        return jsonify({'status': 'error', 'error': 'FTP_PASS not configured'}), 500
+    if not os.path.exists(AENT_CATALOG_FILE):
+        return jsonify({
+            'status': 'error',
+            'error': 'AENT catalog cache not loaded. Use "Refresh AENT Catalog" in Add Records to download it.'
+        }), 409
 
-    # Normalize UPC: digits only, then try 12 and 13-digit forms
+    # Normalize UPC: digits only. AENT's aecprda12.tab stores 12-digit
+    # UPCs with leading zero intact (e.g. 081227986506). We try the raw
+    # form, plus 11-digit (zero-stripped) and 13-digit (prefixed) variants
+    # so both formats match.
     upc_candidates = []
     if upc_raw:
         digits = ''.join(ch for ch in upc_raw if ch.isdigit())
         if digits:
             upc_candidates.append(digits)
-            if len(digits) == 11:
-                upc_candidates.append('0' + digits)
-            if len(digits) == 13:
-                upc_candidates.append(digits[1:])
             if len(digits) == 12:
-                upc_candidates.append('0' + digits)
+                upc_candidates.append(digits[1:])     # zero-stripped (daily-file format)
+                upc_candidates.append('0' + digits)   # 13-digit
+            elif len(digits) == 11:
+                upc_candidates.append('0' + digits)   # pad to 12
+            elif len(digits) == 13:
+                upc_candidates.append(digits[1:])     # 12-digit
+                upc_candidates.append(digits[2:])     # 11-digit
 
     try:
-        import re
-
-        # --- open FTP, find newest dlyprda*.tab ---
-        ftp = FTP()
-        ftp.connect(FTP_HOST, FTP_PORT, timeout=60)
-        ftp.login(FTP_USER, FTP_PASS)
-        ftp.set_pasv(True)
-
-        try:
-            ftp.cwd('/datadist')
-            names = ftp.nlst()
-
-            def _suffix(n):
-                m = re.search(r'(\d+)\.tab$', n)
-                return int(m.group(1)) if m else -1
-
-            a_files = sorted(
-                [n for n in names if n.startswith('dlyprda') and n.endswith('.tab')],
-                key=_suffix
-            )
-            if not a_files:
-                return jsonify({'status': 'error', 'error': 'No dlyprda*.tab files found in /datadist'}), 500
-
-            fname = a_files[-1]
-
-            buf = io.BytesIO()
-            ftp.retrbinary(f'RETR /datadist/{fname}', buf.write)
-            raw = buf.getvalue()
-        finally:
-            try:
-                ftp.quit()
-            except Exception:
-                pass
-
-        # --- parse tab-delimited rows ---
-        text = raw.decode('utf-8', errors='replace')
-        lines = text.splitlines()
-
         CAT_IDX = 1
         ARTIST_IDX = 5
         TITLE_IDX = 6
@@ -17751,7 +17795,6 @@ def aent_price():
                 return None
 
         def _row_match(parts):
-            """Return True if this row matches the requested UPC or catno."""
             if upc_candidates and UPC_IDX < len(parts):
                 row_upc = ''.join(ch for ch in parts[UPC_IDX].strip() if ch.isdigit())
                 if row_upc in upc_candidates:
@@ -17765,50 +17808,58 @@ def aent_price():
             return False
 
         results = []
-        for ln in lines:
-            if not ln:
-                continue
-            parts = ln.split('\t')
-            if len(parts) <= CAT_IDX:
-                continue
-            if not _row_match(parts):
-                continue
+        with open(AENT_CATALOG_FILE, 'r', encoding='utf-8', errors='replace') as fh:
+            for ln in fh:
+                if not ln or not ln.strip():
+                    continue
+                parts = ln.rstrip('\n').split('\t')
+                if len(parts) <= CAT_IDX:
+                    continue
+                if not _row_match(parts):
+                    continue
 
-            wholesale = _num(parts, WHOLESALE_IDX)
-            retail = _num(parts, RETAIL_IDX)
+                wholesale = _num(parts, WHOLESALE_IDX)
+                retail = _num(parts, RETAIL_IDX)
 
-            results.append({
-                'catno': parts[CAT_IDX].strip(),
-                'artist': parts[ARTIST_IDX].strip() if ARTIST_IDX < len(parts) else None,
-                'title': parts[TITLE_IDX].strip() if TITLE_IDX < len(parts) else None,
-                'upc': parts[UPC_IDX].strip() if UPC_IDX < len(parts) else None,
-                'wholesale': round(wholesale, 2) if wholesale is not None else None,
-                'wholesale_cents': int(round(wholesale * 100)) if wholesale is not None else None,
-                'retail': round(retail, 2) if retail is not None else None,
-                'retail_cents': int(round(retail * 100)) if retail is not None else None,
-                'source_file': fname,
-            })
-            if len(results) >= 5:
-                break
+                results.append({
+                    'catno': parts[CAT_IDX].strip(),
+                    'artist': parts[ARTIST_IDX].strip() if ARTIST_IDX < len(parts) else None,
+                    'title': parts[TITLE_IDX].strip() if TITLE_IDX < len(parts) else None,
+                    'upc': parts[UPC_IDX].strip() if UPC_IDX < len(parts) else None,
+                    'wholesale': round(wholesale, 2) if wholesale is not None else None,
+                    'wholesale_cents': int(round(wholesale * 100)) if wholesale is not None else None,
+                    'retail': round(retail, 2) if retail is not None else None,
+                    'retail_cents': int(round(retail * 100)) if retail is not None else None,
+                    'source_file': os.path.basename(AENT_CATALOG_FILE),
+                })
+                if len(results) >= 5:
+                    break
 
         return jsonify({
             'status': 'success',
             'query': {'catno': catno or None, 'upc': upc_raw or None},
-            'source_file': fname,
             'count': len(results),
             'results': results,
             'note': None if results else 'no match',
+            'catalog_cached': True,
         })
 
-    except _socket.timeout:
-        return jsonify({'status': 'error', 'error': 'FTP connection timed out'}), 500
-    except error_perm as e:
-        return jsonify({'status': 'error', 'error': f'FTP auth/path error: {e}'}), 500
     except Exception as e:
         app.logger.error(f"aent price lookup error: {e}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
+
+@app.route('/api/aent/status', methods=['GET'])
+def aent_status():
+    """Report whether the catalog cache exists and how old it is."""
+    exists = os.path.exists(AENT_CATALOG_FILE)
+    info = {'status': 'success', 'catalog_cached': exists}
+    if exists:
+        st = os.stat(AENT_CATALOG_FILE)
+        info['size_bytes'] = st.st_size
+        info['modified_at'] = datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M:%S')
+    return jsonify(info)
 
 if __name__ == '__main__': 
     app.run(debug=True, port=5000)
