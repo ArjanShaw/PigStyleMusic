@@ -452,6 +452,12 @@
                 ? `<span style="color:#856404;background:#fff3cd;font-size:10px;padding:1px 5px;border-radius:4px;margin-left:4px;" title="Waiting for sleeve + disc conditions">⌛</span>`
                 : '';
 
+            // ✅ notes indicator dot
+            const hasNotes = rec.notes && rec.notes.trim() !== '';
+            const notesDot = hasNotes
+                ? '<span title="Has notes" style="display:inline-block;width:6px;height:6px;background:#007bff;border-radius:50%;margin-left:4px;"></span>'
+                : '';
+
             // Price cell: spinner while pricing, otherwise the input
             let priceCell;
             if (pricing) {
@@ -474,7 +480,7 @@
                     <td style="padding: 4px 6px; color: #999; font-size: 11px;">#${rec.id}${pendingBadge}</td>
                     <td style="padding: 4px 6px; max-width: 220px;">
                         <div style="font-weight: 600; color: #333; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                            ${rec.artist || 'Unknown'}
+                            ${rec.artist || 'Unknown'}${notesDot}
                         </div>
                         <div style="color: #666; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
                             ${rec.title || ''}
@@ -501,11 +507,35 @@
                             ${consignorOptions(rec.consignor_id)}
                         </select>
                     </td>
-                    <td style="padding: 4px 6px; text-align: center;">
+                    <td style="padding: 4px 6px; text-align: center; white-space: nowrap;">
+                        <button class="recent-notes" data-id="${rec.id}" title="Edit notes"
+                            style="padding: 3px 8px; background: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 11px;">
+                            <i class="fas fa-pencil-alt"></i>
+                        </button>
                         <button class="recent-delete" data-id="${rec.id}" title="Delete record"
                             style="padding: 3px 8px; background: #dc3545; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 11px;">
                             <i class="fas fa-trash"></i>
                         </button>
+                    </td>
+                </tr>
+                <tr class="recent-notes-row" data-record-id="${rec.id}" style="display: none; background: #f8f9fa;">
+                    <td colspan="7" style="padding: 8px 10px;">
+                        <div style="display: flex; gap: 8px; align-items: flex-start;">
+                            <textarea class="recent-notes-input" data-id="${rec.id}"
+                                placeholder="Enter notes for this record…"
+                                rows="2"
+                                style="flex: 1; padding: 6px 8px; border: 1px solid #ddd; border-radius: 6px; font-size: 12px; resize: vertical; font-family: inherit;">${rec.notes || ''}</textarea>
+                            <div style="display: flex; flex-direction: column; gap: 4px;">
+                                <button class="recent-notes-save" data-id="${rec.id}"
+                                    style="padding: 5px 12px; background: #28a745; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 12px;">
+                                    Save
+                                </button>
+                                <button class="recent-notes-cancel" data-id="${rec.id}"
+                                    style="padding: 5px 12px; background: #6c757d; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 12px;">
+                                    Cancel
+                                </button>
+                            </div>
+                        </div>
                     </td>
                 </tr>
             `;
@@ -521,7 +551,7 @@
                         <th style="text-align: left; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Disc</th>
                         <th style="text-align: left; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Price</th>
                         <th style="text-align: left; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Consignor</th>
-                        <th style="text-align: center; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Del</th>
+                        <th style="text-align: center; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Actions</th>
                     </tr>
                 </thead>
                 <tbody>${rows}</tbody>
@@ -561,6 +591,49 @@
         container.querySelectorAll('.recent-delete').forEach(el => {
             el.addEventListener('click', () => deleteRecentRecord(el.dataset.id));
         });
+
+        // ===== Notes editor events =====
+        container.querySelectorAll('.recent-notes').forEach(el => {
+            el.addEventListener('click', () => toggleNotesRow(el.dataset.id));
+        });
+        container.querySelectorAll('.recent-notes-save').forEach(el => {
+            el.addEventListener('click', () => saveNotes(el.dataset.id));
+        });
+        container.querySelectorAll('.recent-notes-cancel').forEach(el => {
+            el.addEventListener('click', () => toggleNotesRow(el.dataset.id, false));
+        });
+    }
+
+    // ==================== NOTES EDITOR ====================
+
+    function toggleNotesRow(recordId, forceState) {
+        const container = document.getElementById('add-recent');
+        const row = container.querySelector(`.recent-notes-row[data-record-id="${recordId}"]`);
+        if (!row) return;
+
+        const currentlyVisible = row.style.display !== 'none';
+        const show = (forceState === undefined) ? !currentlyVisible : forceState;
+        row.style.display = show ? '' : 'none';
+
+        if (show) {
+            const textarea = row.querySelector('.recent-notes-input');
+            if (textarea) {
+                textarea.focus();
+                textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+            }
+        }
+    }
+
+    async function saveNotes(recordId) {
+        const container = document.getElementById('add-recent');
+        const row = container.querySelector(`.recent-notes-row[data-record-id="${recordId}"]`);
+        if (!row) return;
+        const textarea = row.querySelector('.recent-notes-input');
+        if (!textarea) return;
+
+        const notes = textarea.value;
+        await updateRecentField(recordId, 'notes', notes);
+        toggleNotesRow(recordId, false);
     }
 
     async function updateRecentField(recordId, field, value) {
@@ -574,6 +647,9 @@
             }
         } else if (field === 'consignor_id') {
             body[field] = (value === null || value === 'none') ? null : parseInt(value, 10);
+        } else if (field === 'notes') {
+            // ✅ notes is free-text; empty string clears it
+            body[field] = (value === null || value === undefined) ? '' : String(value);
         } else {
             body[field] = value === null ? null : parseInt(value, 10);
         }
@@ -597,6 +673,9 @@
                     showStatus(`Updated #${idNum} price`, 'success');
                 } else if (field === 'consignor_id') {
                     showStatus(`Updated #${idNum} consignor`, 'success');
+                } else if (field === 'notes') {
+                    showStatus(`Updated #${idNum} notes`, 'success');
+                    renderRecent();   // refresh the notes dot indicator
                 }
             } else {
                 showStatus('Update failed: ' + (result.error || 'unknown'), 'error');

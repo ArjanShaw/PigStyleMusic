@@ -8,6 +8,11 @@
         ? 'http://localhost:5000' 
         : 'https://www.pigstylemusic.com';
 
+    // ✅ Statuses the Edit page should show (New=1, Active=2, Sold=3, Discogs=4).
+    // Previously no status_ids filter was passed, so status_id=1 records
+    // could be omitted depending on the backend default.
+    const EDIT_STATUS_IDS = '1,2,3,4';
+
     function getHeaders() {
         const headers = { 'Content-Type': 'application/json' };
         const token = localStorage.getItem('auth_token');
@@ -51,7 +56,8 @@
         list.innerHTML = '<div style="text-align: center; padding: 20px; color: #888;">Loading...</div>';
         
         try {
-            let url = `${API_BASE}/records?limit=500`;
+            // ✅ Explicitly include status_id=1 (New) along with the rest
+            let url = `${API_BASE}/records?limit=500&status_ids=${EDIT_STATUS_IDS}`;
             if (searchTerm && searchTerm.trim()) {
                 url += `&search=${encodeURIComponent(searchTerm.trim())}`;
             }
@@ -93,6 +99,7 @@
                     <th style="padding: 8px 10px; text-align: right; color: #333;">Price</th>
                     <th style="padding: 8px 10px; text-align: center; color: #333;">Status</th>
                     <th style="padding: 8px 10px; text-align: left; color: #333;">Barcode</th>
+                    <th style="padding: 8px 10px; text-align: center; color: #333;">Notes</th>
                     <th style="padding: 8px 10px; text-align: center; color: #333;">Actions</th>
                 </tr>
             </thead>
@@ -102,6 +109,10 @@
             const statusMap = { 1: 'New', 2: 'Active', 3: 'Sold', 4: 'Discogs' };
             const statusText = statusMap[r.status_id] || 'Unknown';
             const statusClass = r.status_id === 2 ? 'active' : r.status_id === 3 ? 'sold' : r.status_id === 1 ? 'new' : '';
+            const hasNotes = r.notes && r.notes.trim() !== '';
+            const notesCell = hasNotes
+                ? `<span title="${(r.notes || '').replace(/"/g, '&quot;')}" style="display:inline-block;width:8px;height:8px;background:#007bff;border-radius:50%;"></span>`
+                : '<span style="color:#ccc;">—</span>';
             
             html += `<tr>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; font-weight: 600;">${r.id}</td>
@@ -112,6 +123,7 @@
                     <span class="status-badge ${statusClass}">${statusText}</span>
                 </td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; color: #333; font-family: monospace; font-size: 11px;">${r.barcode || '—'}</td>
+                <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center;">${notesCell}</td>
                 <td style="padding: 8px 10px; border-bottom: 1px solid #eee; text-align: center;">
                     <button onclick="erOpenEdit(${r.id})" style="padding: 4px 12px; background: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 11px;">
                         <i class="fas fa-edit"></i> Edit
@@ -141,6 +153,7 @@
         document.getElementById('er-edit-status').value = record.status_id || 1;
         document.getElementById('er-edit-catalog').value = record.catalog_number || '';
         document.getElementById('er-edit-location').value = record.location || '';
+        // ✅ Notes: populate existing notes (empty string if none)
         document.getElementById('er-edit-notes').value = record.notes || '';
         
         // Set condition selects
@@ -181,6 +194,7 @@
             status_id: statusId,
             catalog_number: catalog || null,
             location: location || null,
+            // ✅ notes: empty string clears them (sent as null)
             notes: notes || null
         };
         
