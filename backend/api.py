@@ -17738,6 +17738,15 @@ def aent_price():
     LOCAL catalog cache (data/aent_catalog.tab). No FTP call here — the
     cache is refreshed separately via /api/aent/refresh-catalog.
 
+    Returns BOTH prices from the AENT data:
+        wholesale        - your cost (col 11)
+        wholesale_cents  - cost in cents
+        retail           - advised/list price (col 12)
+        retail_cents     - advised price in cents
+
+    No margin math is done here. The frontend applies the minimum
+    profit rule.
+
     Query params (at least one required):
         upc    - UPC (digits only; 12-digit preferred; 11-digit accepted)
         catno  - AENT catalog number (col 1); tries exact then catno + '.1'

@@ -18,13 +18,17 @@
 
     const RECENT_LIMIT = 20;
 
+    // ==================== PRICE SCALING ====================
+    const PRICE_PCT_BY_QUALITY_INDEX = [100, 89, 77, 66, 54, 43, 31, 20];
+
+    // Minimum profit margin the frontend enforces on proposed prices.
+    // 0.30 = sell price must be at least cost / (1 - 0.30).
+    const MIN_PROFIT_MARGIN = 0.30;
+
     // Records awaiting a price lookup (conditions not yet complete).
     const pendingPriceLookup = new Set();
     // Records currently being priced (AENT lookup in flight) — drives the spinner.
     const pricingInProgress = new Set();
-
-    // ==================== PRICE SCALING ====================
-    const PRICE_PCT_BY_QUALITY_INDEX = [100, 89, 77, 66, 54, 43, 31, 20];
 
     function qualityIndexForCondition(cond) {
         if (!cond) return null;
@@ -50,11 +54,38 @@
         return Math.max(qs, qd);  // worse of the two
     }
 
-    function computeProposedPrice(newPrice, qi) {
-        if (newPrice === null || newPrice === undefined || qi === null) return null;
+    // Minimum sell price that guarantees MIN_PROFIT_MARGIN over cost.
+    // Uses ceil to cents so we never dip below the margin.
+    function minSellPriceFromCost(cost) {
+        if (cost === null || cost === undefined) return null;
+        const c = Number(cost);
+        if (Number.isNaN(c) || c <= 0) return null;
+        return Math.ceil((c / (1 - MIN_PROFIT_MARGIN)) * 100) / 100;
+    }
+
+    // Compute the proposed price from AENT's two prices + the quality index.
+    //   newPrice  = AENT retail (advised price)
+    //   costPrice = AENT wholesale (your cost)
+    //   qi        = effective quality index (0 = M, 7 = P)
+    //
+    // The quality-scaled retail is the market-based price. The cost floor
+    // is the minimum needed to hit MIN_PROFIT_MARGIN. We take the higher
+    // of the two so we never sell below the margin floor.
+    function computeProposedPrice(newPrice, costPrice, qi) {
+        if (qi === null) return null;
         const pct = PRICE_PCT_BY_QUALITY_INDEX[qi];
         if (pct === undefined) return null;
-        return Math.round((Number(newPrice) * pct) / 100 * 100) / 100;
+
+        const scaledRetail = (newPrice !== null && newPrice !== undefined)
+            ? Math.round((Number(newPrice) * pct) / 100 * 100) / 100
+            : null;
+
+        const minForMargin = minSellPriceFromCost(costPrice);
+
+        if (scaledRetail === null && minForMargin === null) return null;
+        if (scaledRetail === null) return minForMargin;
+        if (minForMargin === null) return scaledRetail;
+        return Math.max(scaledRetail, minForMargin);
     }
 
     // ==================== AENT LOOKUP ====================
@@ -71,7 +102,7 @@
 
         if (attempts.length === 0) {
             console.log('🔍 AENT: no catno or upc — skipping');
-            return { price: null, reason: 'no identifiers', error: null, cacheNotLoaded: false };
+            return { price: null, cost: null, reason: 'no identifiers', error: null, cacheNotLoaded: false };
         }
 
         let lastError = null;
@@ -106,9 +137,11 @@
                 console.log('   ↳ response:', data);
                 if (data.status === 'success' && data.results && data.results.length > 0) {
                     const r = data.results[0];
-                    if (r.retail !== null && r.retail !== undefined) {
-                        console.log(`   ✅ AENT retail for ${a.label}: $${r.retail}`);
-                        return { price: Number(r.retail), reason: null, error: null, cacheNotLoaded: false };
+                    const retail = (r.retail !== null && r.retail !== undefined) ? Number(r.retail) : null;
+                    const wholesale = (r.wholesale !== null && r.wholesale !== undefined) ? Number(r.wholesale) : null;
+                    if (retail !== null || wholesale !== null) {
+                        console.log(`   ✅ AENT for ${a.label}: retail $${retail}, wholesale $${wholesale}`);
+                        return { price: retail, cost: wholesale, reason: null, error: null, cacheNotLoaded: false };
                     }
                 }
             } catch (err) {
@@ -118,13 +151,13 @@
         }
 
         if (cacheNotLoaded) {
-            return { price: null, reason: 'cache not loaded', error: lastError, cacheNotLoaded: true };
+            return { price: null, cost: null, reason: 'cache not loaded', error: lastError, cacheNotLoaded: true };
         }
         if (lastError) {
-            return { price: null, reason: 'lookup failed', error: lastError, cacheNotLoaded: false };
+            return { price: null, cost: null, reason: 'lookup failed', error: lastError, cacheNotLoaded: false };
         }
         console.log(`❌ AENT: no match for ${catno || '?'} / ${upc || '?'}`);
-        return { price: null, reason: 'no match', error: null, cacheNotLoaded: false };
+        return { price: null, cost: null, reason: 'no match', error: null, cacheNotLoaded: false };
     }
 
     async function tryProposePriceForRecord(recordId) {
@@ -153,7 +186,7 @@
             renderRecent();
             return false;
         }
-        console.log(`   ↳ effective quality_index = ${qi} → ${PRICE_PCT_BY_QUALITY_INDEX[qi]}% of new`);
+        console.log(`   ↳ effective quality_index = ${qi} → ${PRICE_PCT_BY_QUALITY_INDEX[qi]}% of retail`);
 
         // Show the spinner + status while the lookup runs
         pricingInProgress.add(recordId);
@@ -187,7 +220,7 @@
             return false;
         }
 
-        if (lookup.price === null) {
+        if (lookup.price === null && lookup.cost === null) {
             pricingInProgress.delete(recordId);
             pendingPriceLookup.delete(recordId);
             renderRecent();
@@ -198,8 +231,20 @@
             return false;
         }
 
-        const proposed = computeProposedPrice(lookup.price, qi);
-        console.log(`   ↳ proposed = $${lookup.price} × ${PRICE_PCT_BY_QUALITY_INDEX[qi]}% = $${proposed}`);
+        const proposed = computeProposedPrice(lookup.price, lookup.cost, qi);
+        if (proposed === null) {
+            pricingInProgress.delete(recordId);
+            pendingPriceLookup.add(recordId);
+            renderRecent();
+            showStatus(`⚠️ Could not compute a proposed price for #${recordId}`, 'warning', 8000);
+            return false;
+        }
+
+        const scaledRetail = (lookup.price !== null)
+            ? Math.round((lookup.price * PRICE_PCT_BY_QUALITY_INDEX[qi]) / 100 * 100) / 100
+            : null;
+        const floor = minSellPriceFromCost(lookup.cost);
+        console.log(`   ↳ proposed = max(scaledRetail ${scaledRetail}, costFloor ${floor}) = $${proposed}`);
 
         try {
             const resp = await fetch(`${API_BASE}/records/${recordId}`, {
@@ -214,11 +259,17 @@
                 pendingPriceLookup.delete(recordId);
                 pricingInProgress.delete(recordId);
                 renderRecent();
-                showStatus(
-                    `💰 Proposed price for #${recordId}: $${proposed.toFixed(2)} ` +
-                    `(AENT new $${lookup.price.toFixed(2)} × ${PRICE_PCT_BY_QUALITY_INDEX[qi]}%)`,
-                    'success', 6000
-                );
+
+                let msg = `💰 Proposed price for #${recordId}: $${proposed.toFixed(2)}`;
+                const bits = [];
+                if (lookup.price !== null) {
+                    bits.push(`retail $${lookup.price.toFixed(2)} × ${PRICE_PCT_BY_QUALITY_INDEX[qi]}% = $${scaledRetail.toFixed(2)}`);
+                }
+                if (lookup.cost !== null) {
+                    bits.push(`cost $${lookup.cost.toFixed(2)} → ${Math.round(MIN_PROFIT_MARGIN * 100)}% margin floor $${floor.toFixed(2)}`);
+                }
+                if (bits.length) msg += ` (${bits.join('; ')})`;
+                showStatus(msg, 'success', 6000);
                 return true;
             } else {
                 pricingInProgress.delete(recordId);
