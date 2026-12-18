@@ -262,34 +262,67 @@
             return;
         }
 
-        // "Entire batch that is currently up" = the records shown in the
-        // Recent Additions table (recentRecords). We only price rows that
-        // have both sleeve and disc conditions set, since the quality
-        // index depends on them.
-        const eligible = recentRecords.filter(r =>
+        const purchaseSelect = document.getElementById('add-purchase-select');
+        const purchaseId = purchaseSelect ? purchaseSelect.value : '';
+        if (!purchaseId) {
+            showStatus('Please select a purchase first', 'error', 6000);
+            return;
+        }
+
+        priceAllRunning = true;
+        const btn = document.getElementById('add-price-all-btn');
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Pricing…'; }
+
+        showStatus(`⏳ Loading batch #${purchaseId}…`, 'info', 30000);
+
+        // Fetch every record in the selected purchase's batch (status 1 = draft,
+        // 2 = active). Not scoped to the 20-row Recent Additions list.
+        let batchRecords = [];
+        try {
+            const resp = await fetch(
+                `${API_BASE}/records?batch_id=${encodeURIComponent(purchaseId)}&status_ids=1,2&order_by=id&order_dir=ASC&limit=1000`,
+                { credentials: 'include', headers: { 'Content-Type': 'application/json' } }
+            );
+            const data = await resp.json();
+            if (data.status !== 'success') {
+                priceAllRunning = false;
+                if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-dollar-sign"></i> Price All with AENT'; }
+                showStatus(`❌ Could not load batch #${purchaseId}: ${data.error || 'unknown'}`, 'error', 10000);
+                return;
+            }
+            batchRecords = data.records || [];
+        } catch (err) {
+            priceAllRunning = false;
+            if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-dollar-sign"></i> Price All with AENT'; }
+            showStatus(`❌ Could not load batch #${purchaseId}: ${err.message}`, 'error', 10000);
+            return;
+        }
+
+        const eligible = batchRecords.filter(r =>
             r.condition_sleeve_id && r.condition_disc_id
         );
 
         if (eligible.length === 0) {
-            showStatus('No records in the current batch have both Sleeve and Disc conditions set', 'warning', 6000);
+            priceAllRunning = false;
+            if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-dollar-sign"></i> Price All with AENT'; }
+            showStatus(
+                `Batch #${purchaseId} has no records with both Sleeve and Disc conditions set` +
+                (batchRecords.length ? ` (${batchRecords.length} record(s) in batch, all missing conditions)` : ''),
+                'warning', 8000
+            );
             return;
         }
 
-        const skipped = recentRecords.length - eligible.length;
-        priceAllRunning = true;
-
-        const btn = document.getElementById('add-price-all-btn');
-        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Pricing…'; }
-
+        const skipped = batchRecords.length - eligible.length;
         let successCount = 0;
         let failCount = 0;
 
         setPriceProgress(0, eligible.length);
-        showStatus(`⏳ Pricing ${eligible.length} record(s) from AENT…`, 'info', 120000);
+        showStatus(`⏳ Pricing ${eligible.length} record(s) in batch #${purchaseId} from AENT…`, 'info', 300000);
 
-        // Sequential on purpose: AENT lookups hit a 139 MB catalog file on
-        // the server, and running many in parallel just thrashes disk I/O.
-        // Sequential also lets the progress bar advance predictably.
+        // Sequential on purpose: AENT lookups hit a 139 MB catalog file on the
+        // server, and running many in parallel just thrashes disk I/O. Sequential
+        // also lets the progress bar advance predictably.
         for (let i = 0; i < eligible.length; i++) {
             const rec = eligible[i];
             setPriceProgress(i, eligible.length);
@@ -304,10 +337,10 @@
         priceAllRunning = false;
         if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-dollar-sign"></i> Price All with AENT'; }
 
-        let msg = `💰 Priced ${successCount} of ${eligible.length} record(s)`;
+        let msg = `💰 Priced ${successCount} of ${eligible.length} record(s) in batch #${purchaseId}`;
         if (failCount > 0) msg += ` — ${failCount} failed (no AENT match, missing identifiers, or save error)`;
         if (skipped > 0) msg += ` — ${skipped} skipped (missing conditions)`;
-        showStatus(msg, failCount > 0 ? 'warning' : 'success', 10000);
+        showStatus(msg, failCount > 0 ? 'warning' : 'success', 12000);
     };
 
     // ==================== AENT CATALOG REFRESH ====================
