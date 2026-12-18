@@ -21,18 +21,14 @@
     // ==================== PRICE SCALING ====================
     const PRICE_PCT_BY_QUALITY_INDEX = [100, 89, 77, 66, 54, 43, 31, 20];
 
-    // Minimum profit margin the frontend enforces on proposed prices.
-    // 0.30 = sell price must be at least cost / (1 - 0.30).
-    const MIN_PROFIT_MARGIN = 0.30;
-
     // Records awaiting a price lookup (conditions not yet complete).
     const pendingPriceLookup = new Set();
     // Records currently being priced (AENT lookup in flight) — drives the spinner.
     const pricingInProgress = new Set();
 
-    // Per-record last pricing details, so the UI can show the floor-applied
-    // badge and the un-floored price without persisting anything.
-    // Map<recordId, { floorApplied, scaledRetail, costFloor, finalPrice, lookup }>
+    // Per-record last pricing details, so the UI can show the profit
+    // badge without persisting anything.
+    // Map<recordId, { finalPrice, retail, cost, qualityPct, profitPct }>
     const lastPricingInfo = new Map();
 
     function qualityIndexForCondition(cond) {
@@ -77,74 +73,30 @@
         return Math.round(upper * 100) / 100;
     }
 
-    // Round to nearest .99, but never below `floor` (cost floor).
-    // If the rounded value would drop below the floor, bump to the next
-    // .99 at or above the floor.
-    function roundTo99AboveFloor(value, floor) {
-        let rounded = roundTo99(value);
-        if (floor !== null && floor !== undefined && rounded < floor) {
-            // next .99 >= floor
-            const dollars = Math.floor(floor);
-            let candidate = dollars + 0.99;
-            if (candidate < floor) candidate = dollars + 1.99;
-            rounded = Math.round(candidate * 100) / 100;
-        }
-        return rounded;
-    }
-
-    // Minimum sell price that guarantees MIN_PROFIT_MARGIN over cost.
-    // Not rounded — this is the raw floor used for comparisons.
-    function minSellPriceFromCost(cost) {
-        if (cost === null || cost === undefined) return null;
-        const c = Number(cost);
-        if (Number.isNaN(c) || c <= 0) return null;
-        return Math.ceil((c / (1 - MIN_PROFIT_MARGIN)) * 100) / 100;
-    }
-
-    // Compute the proposed price from AENT's two prices + the quality index.
-    // Returns an object so the caller can see whether the floor applied and
-    // what the un-floored price would have been.
+    // Compute the proposed price from AENT's prices + the quality index.
+    // No cost floor — just quality-scaled retail, rounded to .99.
     //
     //   newPrice  = AENT retail (advised price)
-    //   costPrice = AENT wholesale (your cost)
     //   qi        = effective quality index (0 = M, 7 = P)
-    //
-    // Algorithm:
-    //   1. scaledRetail = retail × quality%
-    //   2. costFloor    = cost / (1 - 0.30), ceiled to cents
-    //   3. raw          = max(scaledRetail, costFloor)
-    //   4. finalPrice   = roundTo99AboveFloor(raw, costFloor)
-    //   5. floorApplied = costFloor > scaledRetail (or scaledRetail is null)
-    function computeProposedPrice(newPrice, costPrice, qi) {
-        if (qi === null) {
-            return { finalPrice: null, scaledRetail: null, costFloor: null, floorApplied: false };
-        }
+    function computeProposedPrice(newPrice, qi) {
+        if (qi === null) return null;
         const pct = PRICE_PCT_BY_QUALITY_INDEX[qi];
-        if (pct === undefined) {
-            return { finalPrice: null, scaledRetail: null, costFloor: null, floorApplied: false };
-        }
+        if (pct === undefined) return null;
+        if (newPrice === null || newPrice === undefined) return null;
 
-        const scaledRetail = (newPrice !== null && newPrice !== undefined)
-            ? Math.round((Number(newPrice) * pct) / 100 * 100) / 100
-            : null;
+        const scaled = Math.round((Number(newPrice) * pct) / 100 * 100) / 100;
+        return roundTo99(scaled);
+    }
 
-        const costFloor = minSellPriceFromCost(costPrice);
-
-        let raw;
-        if (scaledRetail === null && costFloor === null) {
-            return { finalPrice: null, scaledRetail: null, costFloor: null, floorApplied: false };
-        } else if (scaledRetail === null) {
-            raw = costFloor;
-        } else if (costFloor === null) {
-            raw = scaledRetail;
-        } else {
-            raw = Math.max(scaledRetail, costFloor);
-        }
-
-        const finalPrice = roundTo99AboveFloor(raw, costFloor);
-        const floorApplied = (costFloor !== null) && (scaledRetail === null || costFloor > scaledRetail);
-
-        return { finalPrice, scaledRetail, costFloor, floorApplied };
+    // Profit percentage of the final price over cost. Returns null when
+    // cost is missing or zero (margin undefined).
+    function profitPct(finalPrice, cost) {
+        if (finalPrice === null || finalPrice === undefined) return null;
+        if (cost === null || cost === undefined) return null;
+        const c = Number(cost);
+        const p = Number(finalPrice);
+        if (Number.isNaN(c) || Number.isNaN(p) || c <= 0 || p <= 0) return null;
+        return ((p - c) / p) * 100;
     }
 
     // ==================== AENT LOOKUP ====================
@@ -290,8 +242,7 @@
             return false;
         }
 
-        const computed = computeProposedPrice(lookup.price, lookup.cost, qi);
-        const proposed = computed.finalPrice;
+        const proposed = computeProposedPrice(lookup.price, qi);
         if (proposed === null) {
             pricingInProgress.delete(recordId);
             pendingPriceLookup.add(recordId);
@@ -300,21 +251,21 @@
             return false;
         }
 
-        // Remember the details so the UI can show the floor-applied badge
-        // and the un-floored price for this record.
+        const pct = profitPct(proposed, lookup.cost);
+
+        // Remember the details so the UI can show the profit badge for
+        // this record.
         lastPricingInfo.set(recordId, {
-            floorApplied: computed.floorApplied,
-            scaledRetail: computed.scaledRetail,
-            costFloor: computed.costFloor,
             finalPrice: proposed,
             retail: lookup.price,
             cost: lookup.cost,
             qualityPct: PRICE_PCT_BY_QUALITY_INDEX[qi],
+            profitPct: pct,
         });
 
         console.log(
-            `   ↳ scaledRetail=${computed.scaledRetail}, costFloor=${computed.costFloor}, ` +
-            `floorApplied=${computed.floorApplied}, final=${proposed}`
+            `   ↳ retail=${lookup.price}, quality%=${PRICE_PCT_BY_QUALITY_INDEX[qi]}%, ` +
+            `cost=${lookup.cost}, final=${proposed}, profit%=${pct === null ? 'n/a' : pct.toFixed(1)}`
         );
 
         try {
@@ -331,26 +282,15 @@
                 pricingInProgress.delete(recordId);
                 renderRecent();
 
-                // Build a status message that shows the final price AND
-                // what it would have been without the floor.
                 let msg = `💰 Proposed #${recordId}: $${proposed.toFixed(2)}`;
-                if (computed.floorApplied) {
-                    const unfloored = computed.scaledRetail !== null
-                        ? `$${computed.scaledRetail.toFixed(2)}`
-                        : 'n/a';
-                    msg += ` — FLOOR APPLIED (retail-scaled would be ${unfloored}; ` +
-                           `cost $${lookup.cost.toFixed(2)} → 30% floor $${computed.costFloor.toFixed(2)}, ` +
-                           `rounded to .99)`;
-                } else {
-                    const bits = [];
-                    if (lookup.price !== null) {
-                        bits.push(`retail $${lookup.price.toFixed(2)} × ${computed.qualityPct}% = $${computed.scaledRetail.toFixed(2)}`);
-                    }
-                    if (lookup.cost !== null) {
-                        bits.push(`cost $${lookup.cost.toFixed(2)} → floor $${computed.costFloor.toFixed(2)} (not applied)`);
-                    }
-                    if (bits.length) msg += ` (${bits.join('; ')}, rounded to .99)`;
+                const bits = [];
+                if (lookup.price !== null) {
+                    bits.push(`retail $${lookup.price.toFixed(2)} × ${PRICE_PCT_BY_QUALITY_INDEX[qi]}%`);
                 }
+                if (pct !== null) {
+                    bits.push(`cost $${lookup.cost.toFixed(2)} → ${pct.toFixed(0)}% profit`);
+                }
+                if (bits.length) msg += ` (${bits.join('; ')}, rounded to .99)`;
                 showStatus(msg, 'success', 8000);
                 return true;
             } else {
@@ -591,18 +531,15 @@
                 ? '<span title="Has notes" style="display:inline-block;width:6px;height:6px;background:#007bff;border-radius:50%;margin-left:4px;"></span>'
                 : '';
 
-            // Floor-applied badge + tooltip (transient: only for records
-            // priced in this session, until the next reload).
+            // Profit-percentage badge (transient: only for records priced
+            // in this session, until the next reload).
             const info = lastPricingInfo.get(rec.id);
-            let floorBadge = '';
-            if (info && info.floorApplied) {
-                const unfloored = info.scaledRetail !== null ? `$${info.scaledRetail.toFixed(2)}` : 'n/a';
-                const floor = info.costFloor !== null ? `$${info.costFloor.toFixed(2)}` : 'n/a';
-                const tip = `Minimum profit rule applied. ` +
-                            `Without the floor the price would be ${unfloored} ` +
-                            `(retail $${info.retail ?? '?'} × ${info.qualityPct}%). ` +
-                            `Cost $${info.cost ?? '?'} → 30% floor ${floor}.`;
-                floorBadge = `<span title="${tip}" style="display:inline-block;margin-left:4px;color:#856404;background:#fff3cd;font-size:9px;padding:1px 4px;border-radius:3px;cursor:help;">MIN</span>`;
+            let profitBadge = '';
+            if (info && info.profitPct !== null && info.profitPct !== undefined) {
+                const cls = info.profitPct < 30 ? '#f8d7da' : '#d4edda';
+                const fg  = info.profitPct < 30 ? '#721c24' : '#155724';
+                profitBadge =
+                    `<span style="display:inline-block;margin-left:4px;color:${fg};background:${cls};font-size:9px;padding:1px 4px;border-radius:3px;">${info.profitPct.toFixed(0)}%</span>`;
             }
 
             // Price cell: spinner while pricing, otherwise the input
@@ -617,7 +554,7 @@
                     <input type="number" step="0.01" class="recent-price" data-id="${rec.id}"
                         value="${price}"
                         placeholder="no price"
-                        style="width: 80px; padding: 3px 6px; border: 1px solid #ddd; border-radius: 4px; font-size: 11px;">${floorBadge}`;
+                        style="width: 80px; padding: 3px 6px; border: 1px solid #ddd; border-radius: 4px; font-size: 11px;">${profitBadge}`;
             }
 
             const rowBg = pricing ? 'background:#fff8e1;' : '';
