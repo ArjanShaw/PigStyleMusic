@@ -17731,137 +17731,172 @@ def serve_ebay_image(filename):
         return jsonify({'status': 'error', 'error': str(e)}), 500
 
 
-@app.route('/api/aent/price', methods=['GET'])
-def aent_price():
+
+AENT_CATALOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'aent_catalog.tab')
+AENT_INDEX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'aent_index.db')
+
+
+@app.route('/api/aent/refresh-catalog', methods=['POST'])
+def aent_refresh_catalog():
     """
-    Look up the AENT price by UPC or catalog number, reading from the
-    LOCAL catalog cache (data/aent_catalog.tab). No FTP call here — the
-    cache is refreshed separately via /api/aent/refresh-catalog.
-
-    Returns BOTH prices from the AENT data:
-        wholesale        - your cost (col 11)
-        wholesale_cents  - cost in cents
-        retail           - advised/list price (col 12)
-        retail_cents     - advised price in cents
-
-    No margin math is done here. The frontend applies the minimum
-    profit rule.
-
-    Query params (at least one required):
-        upc    - UPC (digits only; 12-digit preferred; 11-digit accepted)
-        catno  - AENT catalog number (col 1); tries exact then catno + '.1'
+    Download the AENT catalog zip from FTP, extract the .tab to
+    AENT_CATALOG_FILE, then rebuild the SQLite index (AENT_INDEX_FILE).
 
     Response:
-        200 {status:'success', count:0, results:[], note:'no match'}
-            when nothing matches — legitimate, not an error.
-        409 {status:'error', error:'catalog not loaded...'} when the local
-            cache file is missing — tells the user to hit Refresh.
-        500 on any real failure.
+        200 {status:'success', size_bytes, refreshed_at, row_count}
+        500 {status:'error', error}
     """
-    catno = (request.args.get('catno') or '').strip()
-    upc_raw = (request.args.get('upc') or '').strip()
-
-    if not catno and not upc_raw:
-        return jsonify({'status': 'error', 'error': 'upc or catno required'}), 400
-
-    if not os.path.exists(AENT_CATALOG_FILE):
-        return jsonify({
-            'status': 'error',
-            'error': 'AENT catalog cache not loaded. Use "Refresh AENT Catalog" in Add Records to download it.'
-        }), 409
-
-    # Normalize UPC: digits only. AENT's aecprda12.tab stores 12-digit
-    # UPCs with leading zero intact (e.g. 081227986506). We try the raw
-    # form, plus 11-digit (zero-stripped) and 13-digit (prefixed) variants
-    # so both formats match.
-    upc_candidates = []
-    if upc_raw:
-        digits = ''.join(ch for ch in upc_raw if ch.isdigit())
-        if digits:
-            upc_candidates.append(digits)
-            if len(digits) == 12:
-                upc_candidates.append(digits[1:])     # zero-stripped (daily-file format)
-                upc_candidates.append('0' + digits)   # 13-digit
-            elif len(digits) == 11:
-                upc_candidates.append('0' + digits)   # pad to 12
-            elif len(digits) == 13:
-                upc_candidates.append(digits[1:])     # 12-digit
-                upc_candidates.append(digits[2:])     # 11-digit
+    FTP_HOST = os.environ.get('FTP_HOST', 'ftp.aent.com')
+    FTP_USER = os.environ.get('FTP_USER', 'ajrsha')
+    FTP_PASS = os.environ.get('FTP_PASS', '')
+    FTP_PORT = int(os.environ.get('FTP_PORT', 21))
+    AENT_CATALOG_REMOTE = '/datadist/aecdata12.zip'
+    AENT_CATALOG_MEMBER = 'aecprda12.tab'
 
     try:
-        CAT_IDX = 1
-        ARTIST_IDX = 5
-        TITLE_IDX = 6
-        WHOLESALE_IDX = 11
-        RETAIL_IDX = 12
-        UPC_IDX = 13
+        from ftplib import FTP
+        import zipfile
+        import io
 
-        def _num(parts, idx):
-            if idx >= len(parts):
-                return None
-            v = parts[idx].replace('$', '').replace(',', '').strip()
-            if not v:
-                return None
-            try:
-                return float(v)
-            except ValueError:
-                return None
+        ftp = FTP()
+        ftp.connect(FTP_HOST, FTP_PORT, timeout=120)
+        ftp.login(FTP_USER, FTP_PASS)
+        ftp.cwd(os.path.dirname(AENT_CATALOG_REMOTE) or '/')
 
-        def _row_match(parts):
-            if upc_candidates and UPC_IDX < len(parts):
-                row_upc = ''.join(ch for ch in parts[UPC_IDX].strip() if ch.isdigit())
-                if row_upc in upc_candidates:
-                    return True
-            if catno and CAT_IDX < len(parts):
-                row_cat = parts[CAT_IDX].strip()
-                if row_cat == catno:
-                    return True
-                if not catno.endswith('.1') and row_cat == catno + '.1':
-                    return True
-            return False
+        buf = io.BytesIO()
+        ftp.retrbinary(f'RETR {os.path.basename(AENT_CATALOG_REMOTE)}', buf.write)
+        ftp.quit()
+        buf.seek(0)
 
-        results = []
-        with open(AENT_CATALOG_FILE, 'r', encoding='utf-8', errors='replace') as fh:
-            for ln in fh:
-                if not ln or not ln.strip():
-                    continue
-                parts = ln.rstrip('\n').split('\t')
-                if len(parts) <= CAT_IDX:
-                    continue
-                if not _row_match(parts):
-                    continue
-
-                wholesale = _num(parts, WHOLESALE_IDX)
-                retail = _num(parts, RETAIL_IDX)
-
-                results.append({
-                    'catno': parts[CAT_IDX].strip(),
-                    'artist': parts[ARTIST_IDX].strip() if ARTIST_IDX < len(parts) else None,
-                    'title': parts[TITLE_IDX].strip() if TITLE_IDX < len(parts) else None,
-                    'upc': parts[UPC_IDX].strip() if UPC_IDX < len(parts) else None,
-                    'wholesale': round(wholesale, 2) if wholesale is not None else None,
-                    'wholesale_cents': int(round(wholesale * 100)) if wholesale is not None else None,
-                    'retail': round(retail, 2) if retail is not None else None,
-                    'retail_cents': int(round(retail * 100)) if retail is not None else None,
-                    'source_file': os.path.basename(AENT_CATALOG_FILE),
-                })
-                if len(results) >= 5:
+        # Extract the .tab from the zip
+        with zipfile.ZipFile(buf) as zf:
+            names = zf.namelist()
+            member = None
+            for n in names:
+                if n.lower().endswith(AENT_CATALOG_MEMBER.lower()):
+                    member = n
                     break
+            if not member:
+                return jsonify({
+                    'status': 'error',
+                    'error': f'{AENT_CATALOG_MEMBER} not found in zip (members: {names[:5]})'
+                }), 500
+            os.makedirs(os.path.dirname(AENT_CATALOG_FILE), exist_ok=True)
+            with zf.open(member) as src, open(AENT_CATALOG_FILE, 'wb') as dst:
+                dst.write(src.read())
+
+        size_bytes = os.path.getsize(AENT_CATALOG_FILE)
+
+        # ---- Rebuild the SQLite index inline ----
+        tmp_path = AENT_INDEX_FILE + '.building'
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            conn = sqlite3.connect(tmp_path)
+            cur = conn.cursor()
+            cur.execute('PRAGMA synchronous = OFF')
+            cur.execute('PRAGMA journal_mode = MEMORY')
+            cur.execute('PRAGMA temp_store = MEMORY')
+            cur.execute('''
+                CREATE TABLE aent (
+                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                    catno     TEXT,
+                    artist    TEXT,
+                    title     TEXT,
+                    upc       TEXT,
+                    wholesale REAL,
+                    retail    REAL
+                )
+            ''')
+
+            CAT_IDX = 1
+            ARTIST_IDX = 5
+            TITLE_IDX = 6
+            WHOLESALE_IDX = 11
+            RETAIL_IDX = 12
+            UPC_IDX = 13
+
+            def _num(parts, idx):
+                if idx >= len(parts):
+                    return None
+                v = parts[idx].replace('$', '').replace(',', '').strip()
+                if not v:
+                    return None
+                try:
+                    return float(v)
+                except ValueError:
+                    return None
+
+            batch = []
+            row_count = 0
+            with open(AENT_CATALOG_FILE, 'r', encoding='utf-8', errors='replace') as fh:
+                for ln in fh:
+                    if not ln or not ln.strip():
+                        continue
+                    parts = ln.rstrip('\n').split('\t')
+                    if len(parts) <= CAT_IDX:
+                        continue
+                    catno_v = parts[CAT_IDX].strip()
+                    upc_v_raw = parts[UPC_IDX].strip() if UPC_IDX < len(parts) else ''
+                    upc_v = ''.join(ch for ch in upc_v_raw if ch.isdigit())
+                    batch.append((
+                        catno_v,
+                        parts[ARTIST_IDX].strip() if ARTIST_IDX < len(parts) else None,
+                        parts[TITLE_IDX].strip() if TITLE_IDX < len(parts) else None,
+                        upc_v or None,
+                        _num(parts, WHOLESALE_IDX),
+                        _num(parts, RETAIL_IDX),
+                    ))
+                    if len(batch) >= 5000:
+                        cur.executemany(
+                            'INSERT INTO aent (catno, artist, title, upc, wholesale, retail) '
+                            'VALUES (?, ?, ?, ?, ?, ?)',
+                            batch
+                        )
+                        row_count += len(batch)
+                        batch.clear()
+                if batch:
+                    cur.executemany(
+                        'INSERT INTO aent (catno, artist, title, upc, wholesale, retail) '
+                        'VALUES (?, ?, ?, ?, ?, ?)',
+                        batch
+                    )
+                    row_count += len(batch)
+
+            cur.execute('CREATE INDEX idx_aent_upc ON aent(upc)')
+            cur.execute('CREATE INDEX idx_aent_catno ON aent(catno)')
+            cur.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)')
+            cur.execute('INSERT INTO meta (key, value) VALUES (?, ?)', ('row_count', str(row_count)))
+            cur.execute('INSERT INTO meta (key, value) VALUES (?, ?)',
+                        ('source_mtime', str(os.path.getmtime(AENT_CATALOG_FILE))))
+            conn.commit()
+            conn.close()
+            os.replace(tmp_path, AENT_INDEX_FILE)
+            app.logger.info(f"AENT index rebuilt: {row_count} rows -> {AENT_INDEX_FILE}")
+        except Exception as e:
+            app.logger.error(f"AENT index rebuild failed: {e}")
+            app.logger.error(traceback.format_exc())
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            return jsonify({
+                'status': 'error',
+                'error': f'Catalog downloaded but index rebuild failed: {e}'
+            }), 500
 
         return jsonify({
             'status': 'success',
-            'query': {'catno': catno or None, 'upc': upc_raw or None},
-            'count': len(results),
-            'results': results,
-            'note': None if results else 'no match',
-            'catalog_cached': True,
+            'size_bytes': size_bytes,
+            'refreshed_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'row_count': row_count,
         })
 
     except Exception as e:
-        app.logger.error(f"aent price lookup error: {e}")
+        app.logger.error(f"aent catalog refresh error: {e}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
-
 
 @app.route('/api/aent/status', methods=['GET'])
 def aent_status():
