@@ -3274,7 +3274,7 @@ def get_records():
         app.logger.error(f"Error in get_records: {e}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
-
+   
 
 @app.route('/api/returns/process', methods=['POST'])
 @login_required
