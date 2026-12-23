@@ -25,6 +25,12 @@
 //   The UI renders a "Discogs Status" box inside the cart
 //   panel showing per-record outcome. Failures are warnings,
 //   never errors — the sale is already durable.
+//
+// MULTI-TERMINAL (session-persistent):
+//   POS payment section renders a <select> populated from
+//   availableTerminals. The chosen terminal ID is stored in
+//   sessionStorage ('cc_selected_terminal') so the cashier
+//   picks once per session and every checkout uses it.
 // ============================================================
 
 (function() {
@@ -111,8 +117,6 @@
     let isProcessingPayment = false;
     let lastOrderId = null;
 
-    // NEW: result of the Discogs cleanup returned by the last
-    // completed sale/return. Rendered as a status box in the cart.
     let lastDiscogsCleanup = null;
 
     let customItemMode = 'sale';
@@ -374,8 +378,6 @@
         `;
     }
 
-    // NEW: Discogs Status box. Shows, per record, whether it had a
-    // discogs_listing_id and whether the listing was deleted.
     function renderDiscogsStatusBox() {
         if (!lastDiscogsCleanup) return '';
         const c = lastDiscogsCleanup;
@@ -456,7 +458,6 @@
         }
 
         if (!hasAny && lastDiscogsCleanup) {
-            // Sale just completed: show the Discogs status box + a reset button.
             return `
                 <div style="background:white;border-radius:12px;border:2px solid #28a745;overflow:hidden;">
                     <div style="background:#28a745;color:white;padding:12px 20px;">
@@ -494,6 +495,13 @@
                 <button onclick="selectPaymentMethod('giftcard')" id="pm-giftcard" class="payment-method-btn" style="padding:8px 16px;background:white;color:#333;border:2px solid #ddd;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;">🎁 Gift Card</button>
             `;
         }
+
+        const savedTerminal = sessionStorage.getItem('cc_selected_terminal') || '';
+        const terminalOptions = availableTerminals.map(t => {
+            const label = (t.device_name || t.id) + (t.status ? ` — ${t.status}` : '');
+            const selected = (savedTerminal && savedTerminal === t.id) ? 'selected' : '';
+            return `<option value="${t.id}" ${selected}>${label}</option>`;
+        }).join('');
 
         return `
             <div style="background:white;border-radius:12px;border:2px solid #28a745;overflow:hidden;">
@@ -596,11 +604,15 @@
                         <div style="padding:12px;background:#f8f9fa;border-radius:8px;text-align:center;border:1px solid #ddd;">
                             <i class="fas fa-print" style="font-size:24px;display:block;margin-bottom:8px;color:#6f42c1;"></i>
                             <div style="font-weight:600;">POS Terminal</div>
-                            <div style="font-size:13px;margin-top:4px;color:#666;">Click "Send to POS" to charge the terminal</div>
+                            <div style="font-size:13px;margin-top:4px;color:#666;">Choose a terminal, then send the payment</div>
                             <div id="pos-status-text" style="font-size:12px;color:#17a2b8;margin-top:4px;">
                                 ${availableTerminals.length > 0 ? `✅ ${availableTerminals.length} terminal(s) available` : '⏳ Checking terminals...'}
                             </div>
                         </div>
+                        <label style="display:block;font-weight:600;color:#555;font-size:13px;margin:8px 0 4px 0;">Send to terminal:</label>
+                        <select id="pos-terminal-select" onchange="saveSelectedTerminal(this.value)" style="width:100%;padding:10px;border:2px solid #ddd;border-radius:8px;font-size:14px;background:white;box-sizing:border-box;">
+                            ${terminalOptions}
+                        </select>
                         <button onclick="sendToPos()" id="send-to-pos-btn" style="width:100%;margin-top:8px;padding:12px;background:#6f42c1;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:600;font-size:15px;">
                             <i class="fas fa-paper-plane"></i> Send to POS
                         </button>
@@ -700,6 +712,10 @@
     window.dismissDiscogsStatus = function() {
         lastDiscogsCleanup = null;
         renderCheckoutPanel();
+    };
+
+    window.saveSelectedTerminal = function(deviceId) {
+        if (deviceId) sessionStorage.setItem('cc_selected_terminal', deviceId);
     };
 
     window.switchCustomMode = function(mode) {
@@ -1304,7 +1320,12 @@
         if (!available || !availableTerminals || availableTerminals.length === 0) {
             showToast('No POS terminals available.', 'error'); return;
         }
-        let deviceId = availableTerminals[0]?.id;
+
+        const savedTerminal = sessionStorage.getItem('cc_selected_terminal');
+        const selectEl = document.getElementById('pos-terminal-select');
+        let deviceId = savedTerminal || selectEl?.value || availableTerminals[0]?.id;
+        if (deviceId) sessionStorage.setItem('cc_selected_terminal', deviceId);
+
         if (!deviceId) { showToast('No POS terminal ID found.', 'error'); return; }
         if (deviceId.startsWith('device:')) deviceId = deviceId.substring(7);
 
@@ -1385,7 +1406,6 @@
     window.executePayment = async function() {
         if (isProcessingPayment) { showToast('⏳ Payment already in progress...', 'warning'); return; }
 
-        // Clear stale Discogs box from a previous sale before starting a new attempt.
         lastDiscogsCleanup = null;
 
         const saleItems = getSaleItems();
