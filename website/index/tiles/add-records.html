@@ -16,16 +16,25 @@
             <input type="checkbox" id="add-use-prev-conditions" style="width: 16px; height: 16px; cursor: pointer;">
             Use previous item's conditions
         </label>
-        <label style="display: flex; align-items: center; gap: 6px; font-size: 13px; color: #444; cursor: pointer;">
-            <input type="checkbox" id="add-propose-price" style="width: 16px; height: 16px; cursor: pointer;">
-            Propose price from AENT
-        </label>
+        <button onclick="priceAllWithAent()" id="add-price-all-btn"
+            style="padding: 5px 14px; background: #6f42c1; color: white; border: none; border-radius: 20px; cursor: pointer; font-size: 12px;"
+            title="Price every record in the selected purchase's batch that has both conditions set">
+            <i class="fas fa-dollar-sign"></i> Price All with AENT
+        </button>
         <button onclick="addRefreshAentCatalog()" id="add-refresh-catalog-btn"
             style="padding: 5px 14px; background: #6f42c1; color: white; border: none; border-radius: 20px; cursor: pointer; font-size: 12px; margin-left: auto;"
             title="Download the full AENT catalog (~1-3 min)">
             <i class="fas fa-cloud-download-alt"></i> Refresh AENT Catalog
         </button>
         <span id="add-catalog-status" style="color: #888; font-size: 11px;"></span>
+    </div>
+
+    <!-- Batch pricing progress -->
+    <div id="add-price-progress" style="display: none; width: 100%; margin: 2px 0;">
+        <div style="background: #e9ecef; border-radius: 4px; height: 8px; overflow: hidden;">
+            <div id="add-price-progress-bar" style="background: #6f42c1; height: 100%; width: 0%; transition: width 0.2s;"></div>
+        </div>
+        <div id="add-price-progress-text" style="font-size: 11px; color: #666; margin-top: 2px;"></div>
     </div>
 
     <!-- Discogs Search -->

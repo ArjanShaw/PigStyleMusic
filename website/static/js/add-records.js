@@ -18,13 +18,19 @@
 
     const RECENT_LIMIT = 20;
 
-    // Records awaiting a price lookup (conditions not yet complete).
-    const pendingPriceLookup = new Set();
-    // Records currently being priced (AENT lookup in flight) — drives the spinner.
-    const pricingInProgress = new Set();
-
     // ==================== PRICE SCALING ====================
     const PRICE_PCT_BY_QUALITY_INDEX = [100, 89, 77, 66, 54, 43, 31, 20];
+
+    // Records currently being priced (AENT lookup in flight) — drives the per-row spinner.
+    const pricingInProgress = new Set();
+
+    // Per-record last pricing details, so the UI can show the profit
+    // badge without persisting anything.
+    // Map<recordId, { finalPrice, retail, cost, qualityPct, profitPct }>
+    const lastPricingInfo = new Map();
+
+    // Guard so two "price all" runs can't overlap.
+    let priceAllRunning = false;
 
     function qualityIndexForCondition(cond) {
         if (!cond) return null;
@@ -50,11 +56,45 @@
         return Math.max(qs, qd);  // worse of the two
     }
 
+    // ==================== PRICE ROUNDING ====================
+    // Round to the nearest ".99" psychological price.
+    //   14.37 -> 13.99   (nearest .99 is 13.99; distance .38 vs .62)
+    //   14.60 -> 14.99   (nearest .99 is 14.99; distance .61 vs .39)
+    //   14.50 -> 14.99   (tie -> round up)
+    function roundTo99(value) {
+        const v = Number(value);
+        if (Number.isNaN(v) || v <= 0) return v;
+        const dollars = Math.floor(v);
+        const lower = dollars + 0.99;
+        const upper = dollars + 1.99;
+        const dLower = Math.abs(v - lower);
+        const dUpper = Math.abs(v - upper);
+        if (dLower < dUpper) return Math.round(lower * 100) / 100;
+        // tie or upper is nearer -> round up
+        return Math.round(upper * 100) / 100;
+    }
+
+    // Compute the proposed price from AENT's prices + the quality index.
+    // No cost floor — just quality-scaled retail, rounded to .99.
     function computeProposedPrice(newPrice, qi) {
-        if (newPrice === null || newPrice === undefined || qi === null) return null;
+        if (qi === null) return null;
         const pct = PRICE_PCT_BY_QUALITY_INDEX[qi];
         if (pct === undefined) return null;
-        return Math.round((Number(newPrice) * pct) / 100 * 100) / 100;
+        if (newPrice === null || newPrice === undefined) return null;
+
+        const scaled = Math.round((Number(newPrice) * pct) / 100 * 100) / 100;
+        return roundTo99(scaled);
+    }
+
+    // Profit percentage of the final price over cost. Returns null when
+    // cost is missing or zero (margin undefined).
+    function profitPct(finalPrice, cost) {
+        if (finalPrice === null || finalPrice === undefined) return null;
+        if (cost === null || cost === undefined) return null;
+        const c = Number(cost);
+        const p = Number(finalPrice);
+        if (Number.isNaN(c) || Number.isNaN(p) || c <= 0 || p <= 0) return null;
+        return ((p - c) / p) * 100;
     }
 
     // ==================== AENT LOOKUP ====================
@@ -71,7 +111,7 @@
 
         if (attempts.length === 0) {
             console.log('🔍 AENT: no catno or upc — skipping');
-            return { price: null, reason: 'no identifiers', error: null, cacheNotLoaded: false };
+            return { price: null, cost: null, reason: 'no identifiers', error: null, cacheNotLoaded: false };
         }
 
         let lastError = null;
@@ -106,9 +146,11 @@
                 console.log('   ↳ response:', data);
                 if (data.status === 'success' && data.results && data.results.length > 0) {
                     const r = data.results[0];
-                    if (r.retail !== null && r.retail !== undefined) {
-                        console.log(`   ✅ AENT retail for ${a.label}: $${r.retail}`);
-                        return { price: Number(r.retail), reason: null, error: null, cacheNotLoaded: false };
+                    const retail = (r.retail !== null && r.retail !== undefined) ? Number(r.retail) : null;
+                    const wholesale = (r.wholesale !== null && r.wholesale !== undefined) ? Number(r.wholesale) : null;
+                    if (retail !== null || wholesale !== null) {
+                        console.log(`   ✅ AENT for ${a.label}: retail $${retail}, wholesale $${wholesale}`);
+                        return { price: retail, cost: wholesale, reason: null, error: null, cacheNotLoaded: false };
                     }
                 }
             } catch (err) {
@@ -118,88 +160,59 @@
         }
 
         if (cacheNotLoaded) {
-            return { price: null, reason: 'cache not loaded', error: lastError, cacheNotLoaded: true };
+            return { price: null, cost: null, reason: 'cache not loaded', error: lastError, cacheNotLoaded: true };
         }
         if (lastError) {
-            return { price: null, reason: 'lookup failed', error: lastError, cacheNotLoaded: false };
+            return { price: null, cost: null, reason: 'lookup failed', error: lastError, cacheNotLoaded: false };
         }
         console.log(`❌ AENT: no match for ${catno || '?'} / ${upc || '?'}`);
-        return { price: null, reason: 'no match', error: null, cacheNotLoaded: false };
+        return { price: null, cost: null, reason: 'no match', error: null, cacheNotLoaded: false };
     }
 
-    async function tryProposePriceForRecord(recordId) {
-        const rec = recentRecords.find(r => r.id === recordId);
-        if (!rec) {
-            console.log(`💰 proposePrice: record ${recordId} not found in recentRecords`);
-            return false;
-        }
+    // Price ONE record. Used internally by the batch runner. Returns
+    // true on success, false otherwise. Never throws.
+    async function priceOneRecord(rec) {
+        const recordId = rec.id;
 
-        if (pricingInProgress.has(recordId)) {
-            console.log(`💰 proposePrice: #${recordId} already pricing — skip`);
-            return false;
-        }
-
-        console.log(`💰 proposePrice(#${recordId}):`, {
-            catalog_number: rec.catalog_number,
-            barcode: rec.barcode,
-            condition_sleeve_id: rec.condition_sleeve_id,
-            condition_disc_id: rec.condition_disc_id,
-        });
+        if (pricingInProgress.has(recordId)) return false;
 
         const qi = effectiveQualityIndex(rec.condition_sleeve_id, rec.condition_disc_id);
-        if (qi === null) {
-            console.log(`   ↳ conditions incomplete → stay pending`);
-            pendingPriceLookup.add(recordId);
-            renderRecent();
-            return false;
-        }
-        console.log(`   ↳ effective quality_index = ${qi} → ${PRICE_PCT_BY_QUALITY_INDEX[qi]}% of new`);
+        if (qi === null) return false;
 
-        // Show the spinner + status while the lookup runs
         pricingInProgress.add(recordId);
         renderRecent();
-        showStatus(`⏳ Pricing #${recordId} from AENT…`, 'info', 120000);
 
         let lookup;
         try {
             lookup = await fetchAentRetailPrice(rec.catalog_number, rec.barcode);
         } catch (err) {
             pricingInProgress.delete(recordId);
-            pendingPriceLookup.add(recordId);
             renderRecent();
-            showStatus(`❌ AENT lookup error for #${recordId}: ${err.message || err}`, 'error', 10000);
             return false;
         }
 
-        if (lookup.cacheNotLoaded) {
+        if (lookup.cacheNotLoaded || lookup.error || (lookup.price === null && lookup.cost === null)) {
             pricingInProgress.delete(recordId);
-            pendingPriceLookup.add(recordId);
             renderRecent();
-            showStatus(`⚠️ AENT catalog not loaded — click "Refresh AENT Catalog" then try again`, 'warning', 10000);
-            return false;
-        }
-
-        if (lookup.error) {
-            pricingInProgress.delete(recordId);
-            pendingPriceLookup.add(recordId);
-            renderRecent();
-            showStatus(`❌ AENT lookup failed for #${recordId}: ${lookup.error}`, 'error', 10000);
-            return false;
-        }
-
-        if (lookup.price === null) {
-            pricingInProgress.delete(recordId);
-            pendingPriceLookup.delete(recordId);
-            renderRecent();
-            showStatus(
-                `No AENT match for "${rec.barcode || rec.catalog_number || '—'}" — price left blank`,
-                'warning', 8000
-            );
             return false;
         }
 
         const proposed = computeProposedPrice(lookup.price, qi);
-        console.log(`   ↳ proposed = $${lookup.price} × ${PRICE_PCT_BY_QUALITY_INDEX[qi]}% = $${proposed}`);
+        if (proposed === null) {
+            pricingInProgress.delete(recordId);
+            renderRecent();
+            return false;
+        }
+
+        const pct = profitPct(proposed, lookup.cost);
+
+        lastPricingInfo.set(recordId, {
+            finalPrice: proposed,
+            retail: lookup.price,
+            cost: lookup.cost,
+            qualityPct: PRICE_PCT_BY_QUALITY_INDEX[qi],
+            profitPct: pct,
+        });
 
         try {
             const resp = await fetch(`${API_BASE}/records/${recordId}`, {
@@ -211,42 +224,124 @@
             const result = await resp.json();
             if (result.status === 'success') {
                 rec.store_price = proposed;
-                pendingPriceLookup.delete(recordId);
                 pricingInProgress.delete(recordId);
                 renderRecent();
-                showStatus(
-                    `💰 Proposed price for #${recordId}: $${proposed.toFixed(2)} ` +
-                    `(AENT new $${lookup.price.toFixed(2)} × ${PRICE_PCT_BY_QUALITY_INDEX[qi]}%)`,
-                    'success', 6000
-                );
                 return true;
-            } else {
-                pricingInProgress.delete(recordId);
-                pendingPriceLookup.add(recordId);
-                renderRecent();
-                showStatus(`❌ Could not save price for #${recordId}: ${result.error || 'unknown'}`, 'error', 10000);
-                return false;
             }
+            pricingInProgress.delete(recordId);
+            renderRecent();
+            return false;
         } catch (err) {
             console.error('Error saving proposed price:', err);
             pricingInProgress.delete(recordId);
-            pendingPriceLookup.add(recordId);
             renderRecent();
-            showStatus(`❌ Could not save price for #${recordId}: ${err.message}`, 'error', 10000);
             return false;
         }
     }
 
-    async function maybeProposePrice(recordId) {
-        const idNum = parseInt(recordId, 10);
-        const proposeCheckbox = document.getElementById('add-propose-price');
-        const proposeOn = proposeCheckbox ? !!proposeCheckbox.checked : false;
-        const rec = recentRecords.find(r => r.id === idNum);
-        if (!rec) return;
-        if (!rec.condition_sleeve_id || !rec.condition_disc_id) return;
-        if (!pendingPriceLookup.has(idNum) && !proposeOn) return;
-        await tryProposePriceForRecord(idNum);
+    // ==================== PRICE ALL (BATCH) ====================
+
+    function setPriceProgress(current, total) {
+        const wrap = document.getElementById('add-price-progress');
+        const bar = document.getElementById('add-price-progress-bar');
+        const text = document.getElementById('add-price-progress-text');
+        if (!wrap || !bar || !text) return;
+        if (total <= 0) {
+            wrap.style.display = 'none';
+            return;
+        }
+        wrap.style.display = 'block';
+        const pct = Math.round((current / total) * 100);
+        bar.style.width = pct + '%';
+        text.textContent = `Pricing… ${current} / ${total}`;
     }
+
+    window.priceAllWithAent = async function() {
+        if (priceAllRunning) {
+            showStatus('Pricing already in progress…', 'info', 3000);
+            return;
+        }
+
+        const purchaseSelect = document.getElementById('add-purchase-select');
+        const purchaseId = purchaseSelect ? purchaseSelect.value : '';
+        if (!purchaseId) {
+            showStatus('Please select a purchase first', 'error', 6000);
+            return;
+        }
+
+        priceAllRunning = true;
+        const btn = document.getElementById('add-price-all-btn');
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Pricing…'; }
+
+        showStatus(`⏳ Loading batch #${purchaseId}…`, 'info', 30000);
+
+        // Fetch every record in the selected purchase's batch (status 1 = draft,
+        // 2 = active). Not scoped to the 20-row Recent Additions list.
+        let batchRecords = [];
+        try {
+            const resp = await fetch(
+                `${API_BASE}/records?batch_id=${encodeURIComponent(purchaseId)}&status_ids=1,2&order_by=id&order_dir=ASC&limit=1000`,
+                { credentials: 'include', headers: { 'Content-Type': 'application/json' } }
+            );
+            const data = await resp.json();
+            if (data.status !== 'success') {
+                priceAllRunning = false;
+                if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-dollar-sign"></i> Price All with AENT'; }
+                showStatus(`❌ Could not load batch #${purchaseId}: ${data.error || 'unknown'}`, 'error', 10000);
+                return;
+            }
+            batchRecords = data.records || [];
+        } catch (err) {
+            priceAllRunning = false;
+            if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-dollar-sign"></i> Price All with AENT'; }
+            showStatus(`❌ Could not load batch #${purchaseId}: ${err.message}`, 'error', 10000);
+            return;
+        }
+
+        const eligible = batchRecords.filter(r =>
+            r.condition_sleeve_id && r.condition_disc_id
+        );
+
+        if (eligible.length === 0) {
+            priceAllRunning = false;
+            if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-dollar-sign"></i> Price All with AENT'; }
+            showStatus(
+                `Batch #${purchaseId} has no records with both Sleeve and Disc conditions set` +
+                (batchRecords.length ? ` (${batchRecords.length} record(s) in batch, all missing conditions)` : ''),
+                'warning', 8000
+            );
+            return;
+        }
+
+        const skipped = batchRecords.length - eligible.length;
+        let successCount = 0;
+        let failCount = 0;
+
+        setPriceProgress(0, eligible.length);
+        showStatus(`⏳ Pricing ${eligible.length} record(s) in batch #${purchaseId} from AENT…`, 'info', 300000);
+
+        // Sequential on purpose: AENT lookups hit a 139 MB catalog file on the
+        // server, and running many in parallel just thrashes disk I/O. Sequential
+        // also lets the progress bar advance predictably.
+        for (let i = 0; i < eligible.length; i++) {
+            const rec = eligible[i];
+            setPriceProgress(i, eligible.length);
+            const ok = await priceOneRecord(rec);
+            if (ok) successCount++; else failCount++;
+            setPriceProgress(i + 1, eligible.length);
+        }
+
+        setPriceProgress(eligible.length, eligible.length);
+        setTimeout(() => setPriceProgress(0, 0), 1500);
+
+        priceAllRunning = false;
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-dollar-sign"></i> Price All with AENT'; }
+
+        let msg = `💰 Priced ${successCount} of ${eligible.length} record(s) in batch #${purchaseId}`;
+        if (failCount > 0) msg += ` — ${failCount} failed (no AENT match, missing identifiers, or save error)`;
+        if (skipped > 0) msg += ` — ${skipped} skipped (missing conditions)`;
+        showStatus(msg, failCount > 0 ? 'warning' : 'success', 12000);
+    };
 
     // ==================== AENT CATALOG REFRESH ====================
 
@@ -445,12 +540,24 @@
             const price = (rec.store_price !== null && rec.store_price !== undefined)
                 ? Number(rec.store_price).toFixed(2)
                 : '';
-            const pending = pendingPriceLookup.has(rec.id);
             const pricing = pricingInProgress.has(rec.id);
 
-            const pendingBadge = pending
-                ? `<span style="color:#856404;background:#fff3cd;font-size:10px;padding:1px 5px;border-radius:4px;margin-left:4px;" title="Waiting for sleeve + disc conditions">⌛</span>`
+            // ✅ notes indicator dot
+            const hasNotes = rec.notes && rec.notes.trim() !== '';
+            const notesDot = hasNotes
+                ? '<span title="Has notes" style="display:inline-block;width:6px;height:6px;background:#007bff;border-radius:50%;margin-left:4px;"></span>'
                 : '';
+
+            // Profit-percentage badge (transient: only for records priced
+            // in this session, until the next reload).
+            const info = lastPricingInfo.get(rec.id);
+            let profitBadge = '';
+            if (info && info.profitPct !== null && info.profitPct !== undefined) {
+                const cls = info.profitPct < 30 ? '#f8d7da' : '#d4edda';
+                const fg  = info.profitPct < 30 ? '#721c24' : '#155724';
+                profitBadge =
+                    `<span style="display:inline-block;margin-left:4px;color:${fg};background:${cls};font-size:9px;padding:1px 4px;border-radius:3px;">${info.profitPct.toFixed(0)}%</span>`;
+            }
 
             // Price cell: spinner while pricing, otherwise the input
             let priceCell;
@@ -464,17 +571,17 @@
                     <input type="number" step="0.01" class="recent-price" data-id="${rec.id}"
                         value="${price}"
                         placeholder="no price"
-                        style="width: 80px; padding: 3px 6px; border: 1px solid #ddd; border-radius: 4px; font-size: 11px;">`;
+                        style="width: 80px; padding: 3px 6px; border: 1px solid #ddd; border-radius: 4px; font-size: 11px;">${profitBadge}`;
             }
 
             const rowBg = pricing ? 'background:#fff8e1;' : '';
 
             return `
                 <tr data-record-id="${rec.id}" style="border-bottom: 1px solid #f5f5f5; ${rowBg}">
-                    <td style="padding: 4px 6px; color: #999; font-size: 11px;">#${rec.id}${pendingBadge}</td>
+                    <td style="padding: 4px 6px; color: #999; font-size: 11px;">#${rec.id}</td>
                     <td style="padding: 4px 6px; max-width: 220px;">
                         <div style="font-weight: 600; color: #333; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                            ${rec.artist || 'Unknown'}
+                            ${rec.artist || 'Unknown'}${notesDot}
                         </div>
                         <div style="color: #666; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
                             ${rec.title || ''}
@@ -501,11 +608,35 @@
                             ${consignorOptions(rec.consignor_id)}
                         </select>
                     </td>
-                    <td style="padding: 4px 6px; text-align: center;">
+                    <td style="padding: 4px 6px; text-align: center; white-space: nowrap;">
+                        <button class="recent-notes" data-id="${rec.id}" title="Edit notes"
+                            style="padding: 3px 8px; background: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 11px;">
+                            <i class="fas fa-pencil-alt"></i>
+                        </button>
                         <button class="recent-delete" data-id="${rec.id}" title="Delete record"
                             style="padding: 3px 8px; background: #dc3545; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 11px;">
                             <i class="fas fa-trash"></i>
                         </button>
+                    </td>
+                </tr>
+                <tr class="recent-notes-row" data-record-id="${rec.id}" style="display: none; background: #f8f9fa;">
+                    <td colspan="7" style="padding: 8px 10px;">
+                        <div style="display: flex; gap: 8px; align-items: flex-start;">
+                            <textarea class="recent-notes-input" data-id="${rec.id}"
+                                placeholder="Enter notes for this record…"
+                                rows="2"
+                                style="flex: 1; padding: 6px 8px; border: 1px solid #ddd; border-radius: 6px; font-size: 12px; resize: vertical; font-family: inherit;">${rec.notes || ''}</textarea>
+                            <div style="display: flex; flex-direction: column; gap: 4px;">
+                                <button class="recent-notes-save" data-id="${rec.id}"
+                                    style="padding: 5px 12px; background: #28a745; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 12px;">
+                                    Save
+                                </button>
+                                <button class="recent-notes-cancel" data-id="${rec.id}"
+                                    style="padding: 5px 12px; background: #6c757d; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 12px;">
+                                    Cancel
+                                </button>
+                            </div>
+                        </div>
                     </td>
                 </tr>
             `;
@@ -521,7 +652,7 @@
                         <th style="text-align: left; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Disc</th>
                         <th style="text-align: left; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Price</th>
                         <th style="text-align: left; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Consignor</th>
-                        <th style="text-align: center; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Del</th>
+                        <th style="text-align: center; padding: 4px 6px; font-size: 10px; color: #888; font-weight: 600;">Actions</th>
                     </tr>
                 </thead>
                 <tbody>${rows}</tbody>
@@ -534,16 +665,15 @@
     function bindRecentEvents() {
         const container = document.getElementById('add-recent');
 
+        // Sleeve / disc changes only save the field now — no pricing trigger.
         container.querySelectorAll('.recent-sleeve').forEach(el => {
             el.addEventListener('change', async () => {
                 await updateRecentField(el.dataset.id, 'condition_sleeve_id', el.value || null);
-                maybeProposePrice(el.dataset.id);
             });
         });
         container.querySelectorAll('.recent-disc').forEach(el => {
             el.addEventListener('change', async () => {
                 await updateRecentField(el.dataset.id, 'condition_disc_id', el.value || null);
-                maybeProposePrice(el.dataset.id);
             });
         });
         container.querySelectorAll('.recent-consignor').forEach(el => {
@@ -561,6 +691,49 @@
         container.querySelectorAll('.recent-delete').forEach(el => {
             el.addEventListener('click', () => deleteRecentRecord(el.dataset.id));
         });
+
+        // ===== Notes editor events =====
+        container.querySelectorAll('.recent-notes').forEach(el => {
+            el.addEventListener('click', () => toggleNotesRow(el.dataset.id));
+        });
+        container.querySelectorAll('.recent-notes-save').forEach(el => {
+            el.addEventListener('click', () => saveNotes(el.dataset.id));
+        });
+        container.querySelectorAll('.recent-notes-cancel').forEach(el => {
+            el.addEventListener('click', () => toggleNotesRow(el.dataset.id, false));
+        });
+    }
+
+    // ==================== NOTES EDITOR ====================
+
+    function toggleNotesRow(recordId, forceState) {
+        const container = document.getElementById('add-recent');
+        const row = container.querySelector(`.recent-notes-row[data-record-id="${recordId}"]`);
+        if (!row) return;
+
+        const currentlyVisible = row.style.display !== 'none';
+        const show = (forceState === undefined) ? !currentlyVisible : forceState;
+        row.style.display = show ? '' : 'none';
+
+        if (show) {
+            const textarea = row.querySelector('.recent-notes-input');
+            if (textarea) {
+                textarea.focus();
+                textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+            }
+        }
+    }
+
+    async function saveNotes(recordId) {
+        const container = document.getElementById('add-recent');
+        const row = container.querySelector(`.recent-notes-row[data-record-id="${recordId}"]`);
+        if (!row) return;
+        const textarea = row.querySelector('.recent-notes-input');
+        if (!textarea) return;
+
+        const notes = textarea.value;
+        await updateRecentField(recordId, 'notes', notes);
+        toggleNotesRow(recordId, false);
     }
 
     async function updateRecentField(recordId, field, value) {
@@ -574,6 +747,9 @@
             }
         } else if (field === 'consignor_id') {
             body[field] = (value === null || value === 'none') ? null : parseInt(value, 10);
+        } else if (field === 'notes') {
+            // ✅ notes is free-text; empty string clears it
+            body[field] = (value === null || value === undefined) ? '' : String(value);
         } else {
             body[field] = value === null ? null : parseInt(value, 10);
         }
@@ -597,6 +773,9 @@
                     showStatus(`Updated #${idNum} price`, 'success');
                 } else if (field === 'consignor_id') {
                     showStatus(`Updated #${idNum} consignor`, 'success');
+                } else if (field === 'notes') {
+                    showStatus(`Updated #${idNum} notes`, 'success');
+                    renderRecent();   // refresh the notes dot indicator
                 }
             } else {
                 showStatus('Update failed: ' + (result.error || 'unknown'), 'error');
@@ -609,8 +788,8 @@
 
     async function deleteRecentRecord(recordId) {
         const idNum = parseInt(recordId, 10);
-        pendingPriceLookup.delete(idNum);
         pricingInProgress.delete(idNum);
+        lastPricingInfo.delete(idNum);
         const rec = recentRecords.find(r => r.id === idNum);
         const label = rec ? `#${idNum} (${rec.artist || 'Unknown'} - ${rec.title || ''})` : `#${idNum}`;
 
@@ -800,9 +979,7 @@
         }
 
         const usePrevCheckbox = document.getElementById('add-use-prev-conditions');
-        const proposeCheckbox = document.getElementById('add-propose-price');
         const usePrevConditions = usePrevCheckbox ? !!usePrevCheckbox.checked : false;
-        const proposePrice = proposeCheckbox ? !!proposeCheckbox.checked : false;
 
         const template = recentRecords.length > 0 ? recentRecords[0] : null;
 
@@ -812,7 +989,6 @@
 
         console.log('📀 addRecord: flags and resolved fields:', {
             usePrevConditions,
-            proposePrice,
             template_id: template ? template.id : null,
             template_sleeve: template ? template.condition_sleeve_id : null,
             template_disc: template ? template.condition_disc_id : null,
@@ -878,26 +1054,7 @@
 
                 await loadRecentRecords();
 
-                if (proposePrice && newId) {
-                    const newRec = recentRecords.find(r => r.id === newId);
-                    const hasBothConditions = newRec && newRec.condition_sleeve_id && newRec.condition_disc_id;
-                    console.log(`💰 proposePrice decision for #${newId}:`, {
-                        proposePrice,
-                        hasBothConditions,
-                        newRec_sleeve: newRec ? newRec.condition_sleeve_id : null,
-                        newRec_disc: newRec ? newRec.condition_disc_id : null,
-                    });
-                    if (hasBothConditions) {
-                        await tryProposePriceForRecord(newId);
-                    } else {
-                        pendingPriceLookup.add(newId);
-                        renderRecent();
-                        showStatus(
-                            `⏳ #${newId} added — set both Sleeve and Disc conditions to get the AENT-proposed price`,
-                            'info', 8000
-                        );
-                    }
-                }
+                // No per-record pricing here anymore — use "Price All with AENT".
 
                 const searchInput = document.getElementById('add-search-input');
                 if (searchInput) {
