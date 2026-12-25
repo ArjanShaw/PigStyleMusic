@@ -13664,7 +13664,6 @@ def filter_records():
         'count': len(records)
     })
 
-
 @app.route('/api/gift-card/adjust', methods=['POST'])
 @login_required
 def gift_card_adjust():
@@ -13678,7 +13677,6 @@ def gift_card_adjust():
         data = request.json or {}
         code = (data.get('code') or '').upper().strip()
         reason = (data.get('reason') or '').strip()
-        recipient_name = (data.get('recipient_name') or '').strip()
         reference_id = (data.get('reference_id') or '').strip()
 
         if not code:
@@ -13695,7 +13693,7 @@ def gift_card_adjust():
         conn = get_db()
         cursor = conn.cursor()
 
-        # ----- Idempotency: return prior result for a reused reference_id -----
+        # Idempotency: return prior result for a reused reference_id
         if reference_id:
             cursor.execute('''
                 SELECT id, source_id, amount, description
@@ -13731,11 +13729,6 @@ def gift_card_adjust():
         existing = cursor.fetchone()
         is_new_card = existing is None
 
-        if is_new_card and not recipient_name:
-            conn.close()
-            return jsonify({'status': 'error',
-                            'error': 'recipient_name is required when activating a new card'}), 400
-
         cursor.execute('''
             SELECT COALESCE(SUM(amount), 0) AS balance
             FROM journal_entries_simple
@@ -13762,7 +13755,7 @@ def gift_card_adjust():
         signed_amount = amount_cents if delta > 0 else -amount_cents
 
         if is_new_card:
-            description = f"{recipient_name} | {code} | ${delta:.2f} | NEW GIFT CARD"
+            description = f"{code} | ${delta:.2f} | NEW GIFT CARD"
             if reason: description += f" | {reason}"
             post_from_id, post_to_id = cash['id'], liability['id']
         else:
@@ -13783,7 +13776,6 @@ def gift_card_adjust():
             ''', (today, description, code, post_from_id, post_to_id,
                   signed_amount, reference_id or None))
         except sqlite3.IntegrityError:
-            # reference_id is unique — another request already wrote it.
             conn.rollback()
             conn.close()
             return jsonify({'status': 'success',
@@ -13807,6 +13799,7 @@ def gift_card_adjust():
         app.logger.error(f'Gift card adjust error: {str(e)}')
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
+
 
 @app.route('/api/gift-card/balance/<code>', methods=['GET'])
 def get_gift_card_balance(code):

@@ -98,7 +98,7 @@
     let lastOrderId = null;
 
     let lastDiscogsCleanup = null;
-    let lastGiftCardIssuance = null;   // [{ code, recipient, amount, status, message, new_balance }]
+    let lastGiftCardIssuance = null;
 
     let customItemMode = 'sale';
     let returnToStockDefault = true;
@@ -162,7 +162,6 @@
         const returnTax = calculateTax(returnSub);
         const saleGross = saleSub + saleTax;
 
-        // Discounts apply only to taxable sale items (never gift-card face value).
         const discountBase = taxableSub + saleTax;
         let discTotal = 0;
         if (discountPercent > 0) discTotal = discountBase * (discountPercent / 100);
@@ -297,39 +296,6 @@
                         <button onclick="clearDiscount()" style="padding:10px 20px;background:#dc3545;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:600;">Remove</button>
                         <button onclick="closeDiscountModal()" style="padding:10px 20px;background:#6c757d;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:600;">Cancel</button>
                         <button onclick="applyDiscount()" style="padding:10px 20px;background:#ffc107;color:#333;border:none;border-radius:8px;cursor:pointer;font-weight:600;"><i class="fas fa-check"></i> Apply</button>
-                    </div>
-                </div>
-            </div>
-
-            <div id="giftcard-sell-modal" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.6);z-index:10005;align-items:center;justify-content:center;">
-                <div style="background:white;border-radius:16px;max-width:450px;width:95%;padding:30px;box-shadow:0 20px 60px rgba(0,0,0,0.3);">
-                    <div style="display:flex;justify-content:space-between;align-items:start;margin-bottom:16px;">
-                        <h2 style="margin:0;color:#333;font-size:20px;">🎁 Sell Gift Card</h2>
-                        <button onclick="closeGiftCardSellModal()" style="background:none;border:none;font-size:28px;cursor:pointer;color:#999;padding:0 8px;">&times;</button>
-                    </div>
-                    <div style="margin-bottom:12px;">
-                        <label style="display:block;font-weight:600;color:#555;font-size:13px;margin-bottom:4px;">Gift Card Barcode *</label>
-                        <input type="text" id="gc-sell-barcode" placeholder="Scan or enter barcode..." style="width:100%;padding:10px;border:2px solid #ddd;border-radius:8px;font-size:14px;font-family:monospace;text-transform:uppercase;box-sizing:border-box;">
-                        <div id="gc-sell-barcode-status" style="margin-top:4px;font-size:12px;color:#666;"></div>
-                    </div>
-                    <div style="margin-bottom:12px;">
-                        <label style="display:block;font-weight:600;color:#555;font-size:13px;margin-bottom:4px;">Face Value ($) *</label>
-                        <input type="number" id="gc-sell-amount" placeholder="25.00" step="0.01" min="0.01" style="width:100%;padding:10px;border:2px solid #ddd;border-radius:8px;font-size:16px;box-sizing:border-box;">
-                        <div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap;">
-                            <button onclick="document.getElementById('gc-sell-amount').value=10" style="padding:4px 14px;background:#e9ecef;border:1px solid #ddd;border-radius:4px;cursor:pointer;font-size:12px;">$10</button>
-                            <button onclick="document.getElementById('gc-sell-amount').value=25" style="padding:4px 14px;background:#e9ecef;border:1px solid #ddd;border-radius:4px;cursor:pointer;font-size:12px;">$25</button>
-                            <button onclick="document.getElementById('gc-sell-amount').value=50" style="padding:4px 14px;background:#e9ecef;border:1px solid #ddd;border-radius:4px;cursor:pointer;font-size:12px;">$50</button>
-                            <button onclick="document.getElementById('gc-sell-amount').value=100" style="padding:4px 14px;background:#e9ecef;border:1px solid #ddd;border-radius:4px;cursor:pointer;font-size:12px;">$100</button>
-                        </div>
-                    </div>
-                    <div style="margin-bottom:12px;">
-                        <label style="display:block;font-weight:600;color:#555;font-size:13px;margin-bottom:4px;">Recipient Name *</label>
-                        <input type="text" id="gc-sell-recipient" placeholder="Recipient name" style="width:100%;padding:10px;border:2px solid #ddd;border-radius:8px;font-size:14px;box-sizing:border-box;">
-                    </div>
-                    <div id="gc-sell-error" style="display:none;padding:10px;background:#f8d7da;color:#721c24;border-radius:8px;font-size:13px;margin-bottom:12px;"></div>
-                    <div style="display:flex;gap:10px;justify-content:flex-end;">
-                        <button onclick="closeGiftCardSellModal()" style="padding:10px 20px;background:#6c757d;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:600;">Cancel</button>
-                        <button onclick="addGiftCardSaleToCart()" style="padding:10px 24px;background:#28a745;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:600;"><i class="fas fa-cart-plus"></i> Add Gift Card</button>
                     </div>
                 </div>
             </div>
@@ -476,7 +442,6 @@
                     <div style="flex:1;min-width:0;">
                         <div style="color:${ok ? '#28a745' : '#dc3545'};font-weight:600;">
                             ${g.code} — $${(g.amount || 0).toFixed(2)}
-                            <span style="color:#888;font-weight:400;">(${g.recipient || 'recipient'})</span>
                         </div>
                         <div style="color:#888;font-size:11px;word-break:break-word;">
                             ${ok
@@ -967,7 +932,6 @@
     window.openGiftCardSellModal = function() {
         document.getElementById('gc-sell-barcode').value = '';
         document.getElementById('gc-sell-amount').value = '';
-        document.getElementById('gc-sell-recipient').value = '';
         document.getElementById('gc-sell-barcode-status').textContent = '';
         document.getElementById('gc-sell-error').style.display = 'none';
         document.getElementById('giftcard-sell-modal').style.display = 'flex';
@@ -979,26 +943,24 @@
     window.addGiftCardSaleToCart = function() {
         const barcode = (document.getElementById('gc-sell-barcode').value || '').trim().toUpperCase();
         const amount = parseFloat(document.getElementById('gc-sell-amount').value);
-        const recipient = (document.getElementById('gc-sell-recipient').value || '').trim();
         const errEl = document.getElementById('gc-sell-error');
 
         function fail(msg) { errEl.textContent = msg; errEl.style.display = 'block'; }
 
         if (!barcode || barcode.length < 3) { fail('Please scan or enter a valid barcode.'); return; }
         if (!amount || amount <= 0) { fail('Please enter a valid face value.'); return; }
-        if (!recipient) { fail('Recipient name is required.'); return; }
         if (checkGiftCardDuplicate(barcode)) { fail(`Gift card ${barcode} is already in the cart.`); return; }
 
         const item = {
             id: 'gc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
             type: 'giftcard_sale',
             title: 'Gift Card ' + barcode,
-            artist: recipient,
+            artist: 'Gift Card',
             price: amount,
             quantity: 1,
             direction: 'sale',
             taxable: false,
-            options: { barcode, recipient }
+            options: { barcode }
         };
         window.cart.addItem(item);
         closeGiftCardSellModal();
@@ -1012,7 +974,7 @@
         return items.some(i => i.type === 'giftcard_sale' && (i.options?.barcode || '').toUpperCase() === barcode.toUpperCase());
     }
 
-    // ========== RECORD SEARCH (unchanged) ==========
+    // ========== RECORD SEARCH ==========
     window.searchRecords = async function() {
         const input = document.getElementById('record-search-input');
         const query = input?.value?.trim();
@@ -1229,7 +1191,7 @@
         }
     };
 
-    // ===== GIFT CARD TENDER (unchanged) =====
+    // ===== GIFT CARD TENDER =====
     window.applyGiftCard = async function() {
         const input = document.getElementById('giftcard-code');
         const statusEl = document.getElementById('giftcard-status');
@@ -1414,26 +1376,25 @@
         const results = [];
         for (const item of gcItems) {
             const barcode = (item.options?.barcode || '').toUpperCase();
-            const recipient = item.options?.recipient || '';
             const amount = Number(item.price) || 0;
             const referenceId = `ord_${orderId || 'noid'}_gc_${barcode}`;
             try {
                 const res = await fetch(`${API_BASE}/api/gift-card/adjust`, {
                     method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        code: barcode, delta: amount, recipient_name: recipient,
+                        code: barcode, delta: amount,
                         reason: `Gift card sale — order ${orderId || ''}`,
                         reference_id: referenceId
                     })
                 });
                 const data = await res.json().catch(() => ({}));
                 if (res.ok && data.status === 'success') {
-                    results.push({ code: barcode, recipient, amount, status: 'success', new_balance: data.new_balance, message: data.message });
+                    results.push({ code: barcode, amount, status: 'success', new_balance: data.new_balance, message: data.message });
                 } else {
-                    results.push({ code: barcode, recipient, amount, status: 'failed', message: data.error || `HTTP ${res.status}` });
+                    results.push({ code: barcode, amount, status: 'failed', message: data.error || `HTTP ${res.status}` });
                 }
             } catch (err) {
-                results.push({ code: barcode, recipient, amount, status: 'failed', message: err.message });
+                results.push({ code: barcode, amount, status: 'failed', message: err.message });
             }
         }
         return results;
@@ -1449,10 +1410,8 @@
         let entries = paymentEntries.length > 0 ? [...paymentEntries] : [];
         if (giftCardApplied > 0) entries.push({ method: 'Gift Card', amount: giftCardApplied });
 
-        // amountDue is what remains after gift-card tender; never negative.
         const amountDue = Math.max(0, Math.round((totals.saleTotal - giftCardApplied) * 100) / 100);
 
-        // Reconcile: only add a synthetic shortfall when entries don't cover amountDue.
         const entriesSum = entries.reduce((s, e) => s + (e.amount || 0), 0);
         const shortfall = Math.round((amountDue - entriesSum) * 100) / 100;
         if (shortfall > 0.01) {
@@ -1494,7 +1453,6 @@
                 lastOrderId = result.orderId;
                 lastDiscogsCleanup = result.discogs_cleanup || null;
 
-                // Issue gift cards (product sales) after the order is durable.
                 lastGiftCardIssuance = await issueGiftCardsForOrder(saleItems, result.orderId);
                 const gcFailures = lastGiftCardIssuance.filter(g => g.status !== 'success');
 
@@ -1592,7 +1550,6 @@
 
             lastDiscogsCleanup = completeData.discogs_cleanup || null;
 
-            // Issue any gift-card product sales in the mixed cart.
             lastGiftCardIssuance = await issueGiftCardsForOrder(saleItems, completeData.order_id || completeData.return_id);
             const gcFailures = lastGiftCardIssuance.filter(g => g.status !== 'success');
 
@@ -1677,7 +1634,7 @@
                 const price = item.price || 0;
                 let desc, tag = '';
                 if (item.type === 'bernie') { tag = 'Bernie'; desc = item.title || 'Donation'; }
-                else if (item.type === 'giftcard_sale') { tag = 'Gift Card'; desc = (item.options?.barcode || 'Gift Card') + ' — ' + (item.options?.recipient || ''); }
+                else if (item.type === 'giftcard_sale') { tag = 'Gift Card'; desc = item.options?.barcode || 'Gift Card'; }
                 else if (item.type === 'custom') { tag = 'Custom'; desc = item.title || 'Custom Item'; }
                 else { desc = `${item.artist || 'Unknown'} - ${item.title || 'Unknown'}`; }
                 r += fmtLine(desc, qty, price, qty * price, tag);
@@ -1770,8 +1727,6 @@
         const data = await response.json();
         if (data.status !== 'success') throw new Error(data.error || 'Order submission failed.');
 
-        // $0 orders skip Square; the backend already marked payment_status='paid'.
-        // Still call /api/order/complete to flip order status + Discogs cleanup.
         const completeRes = await fetch(`${API_BASE}/api/order/complete`, {
             method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ order_id: data.order_id, transaction_id: 'admin_checkout_' + Date.now() })

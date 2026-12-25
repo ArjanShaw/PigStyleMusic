@@ -3,9 +3,11 @@
 <!-- Admin custom checkout tile. Renders into                      -->
 <!-- #custom-checkout-container via custom-checkout.js.            -->
 <!--                                                              -->
-<!-- Includes styles for the Discogs Status box that shows         -->
-<!-- whether checked-out records had a discogs_listing_id and      -->
-<!-- whether their listing was successfully removed.               -->
+<!-- Styles for the Discogs Status box and the Gift Card issuance  -->
+<!-- Status box (rendered inline by the JS).                       -->
+<!--                                                              -->
+<!-- The "Sell Gift Card" modal lives here in the tile so the      -->
+<!-- static HTML is owned by the tile, matching gift-cards.html.   -->
 <!-- ============================================================ -->
 
 <div style="display: flex; flex-direction: column; align-items: center; justify-content: flex-start; height: 100%; background: white; border-radius: 16px; padding: 20px; gap: 10px; overflow: hidden; width: 100%;">
@@ -94,6 +96,59 @@
             font-size: 13px;
         }
 
+        /* Gift card issuance status box (mirrors the Discogs box) */
+        #custom-checkout-container .cc-giftcard-box {
+            margin-top: 12px;
+            border-radius: 8px;
+            overflow: hidden;
+            border: 1px solid #e0e0e0;
+        }
+        #custom-checkout-container .cc-giftcard-box.is-success { border-color: #c3e6cb; }
+        #custom-checkout-container .cc-giftcard-box.is-warning { border-color: #ffeeba; }
+        #custom-checkout-container .cc-giftcard-box.is-error   { border-color: #f5c6cb; }
+        #custom-checkout-container .cc-giftcard-header {
+            padding: 8px 12px;
+            font-weight: 700;
+            font-size: 13px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        #custom-checkout-container .cc-giftcard-box.is-success .cc-giftcard-header { background: #e8f5e9; color: #1b5e20; }
+        #custom-checkout-container .cc-giftcard-box.is-warning .cc-giftcard-header { background: #fff3cd; color: #856404; }
+        #custom-checkout-container .cc-giftcard-box.is-error   .cc-giftcard-header { background: #f8d7da; color: #721c24; }
+        #custom-checkout-container .cc-giftcard-summary {
+            font-weight: 500;
+            font-size: 11px;
+            opacity: 0.85;
+        }
+        #custom-checkout-container .cc-giftcard-body {
+            background: white;
+            padding: 6px 12px;
+            max-height: 180px;
+            overflow-y: auto;
+        }
+        #custom-checkout-container .cc-giftcard-row {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            padding: 4px 0;
+            border-bottom: 1px dashed #eee;
+            font-size: 12px;
+        }
+        #custom-checkout-container .cc-giftcard-row:last-child { border-bottom: none; }
+        #custom-checkout-container .cc-giftcard-row .cc-gc-icon { flex-shrink: 0; }
+        #custom-checkout-container .cc-giftcard-row .cc-gc-label { font-weight: 600; }
+        #custom-checkout-container .cc-giftcard-row .cc-gc-note {
+            color: #888;
+            font-size: 11px;
+            word-break: break-word;
+        }
+        #custom-checkout-container .cc-giftcard-row.status-success .cc-gc-label { color: #28a745; }
+        #custom-checkout-container .cc-giftcard-row.status-failed  .cc-gc-label { color: #dc3545; }
+
         @media (max-width: 900px) {
             #custom-checkout-container .cc-grid-2 { grid-template-columns: 1fr !important; }
             #custom-checkout-container .cc-sticky { position: static !important; }
@@ -102,5 +157,46 @@
 
     <div id="custom-checkout-container" style="width: 100%; height: 100%; overflow-y: auto;">
         <!-- Content rendered by custom-checkout.js -->
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- SELL GIFT CARD modal (tile-owned static HTML)                 -->
+    <!-- Opened by openGiftCardSellModal() from custom-checkout.js     -->
+    <!-- ============================================================ -->
+    <div id="giftcard-sell-modal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.6); z-index: 10005; align-items: center; justify-content: center;">
+        <div style="background: white; border-radius: 16px; max-width: 450px; width: 95%; padding: 30px; box-shadow: 0 20px 60px rgba(0,0,0,0.3);">
+            <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 16px;">
+                <h2 style="margin: 0; color: #333; font-size: 20px;">🎁 Sell Gift Card</h2>
+                <button onclick="closeGiftCardSellModal()" style="background: none; border: none; font-size: 28px; cursor: pointer; color: #999; padding: 0 8px;">&times;</button>
+            </div>
+
+            <div style="margin-bottom: 12px;">
+                <label style="display: block; font-weight: 600; color: #555; font-size: 13px; margin-bottom: 4px;">Gift Card Barcode *</label>
+                <input type="text" id="gc-sell-barcode" placeholder="Scan or enter barcode..."
+                       style="width: 100%; padding: 10px; border: 2px solid #ddd; border-radius: 8px; font-size: 14px; font-family: monospace; text-transform: uppercase; box-sizing: border-box;">
+                <div id="gc-sell-barcode-status" style="margin-top: 4px; font-size: 12px; color: #666;"></div>
+            </div>
+
+            <div style="margin-bottom: 12px;">
+                <label style="display: block; font-weight: 600; color: #555; font-size: 13px; margin-bottom: 4px;">Face Value ($) *</label>
+                <input type="number" id="gc-sell-amount" placeholder="25.00" step="0.01" min="0.01"
+                       style="width: 100%; padding: 10px; border: 2px solid #ddd; border-radius: 8px; font-size: 16px; box-sizing: border-box;">
+                <div style="display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap;">
+                    <button onclick="document.getElementById('gc-sell-amount').value=10" style="padding: 4px 14px; background: #e9ecef; border: 1px solid #ddd; border-radius: 4px; cursor: pointer; font-size: 12px;">$10</button>
+                    <button onclick="document.getElementById('gc-sell-amount').value=25" style="padding: 4px 14px; background: #e9ecef; border: 1px solid #ddd; border-radius: 4px; cursor: pointer; font-size: 12px;">$25</button>
+                    <button onclick="document.getElementById('gc-sell-amount').value=50" style="padding: 4px 14px; background: #e9ecef; border: 1px solid #ddd; border-radius: 4px; cursor: pointer; font-size: 12px;">$50</button>
+                    <button onclick="document.getElementById('gc-sell-amount').value=100" style="padding: 4px 14px; background: #e9ecef; border: 1px solid #ddd; border-radius: 4px; cursor: pointer; font-size: 12px;">$100</button>
+                </div>
+            </div>
+
+            <div id="gc-sell-error" style="display: none; padding: 10px; background: #f8d7da; color: #721c24; border-radius: 8px; font-size: 13px; margin-bottom: 12px;"></div>
+
+            <div style="display: flex; gap: 10px; justify-content: flex-end;">
+                <button onclick="closeGiftCardSellModal()" style="padding: 10px 20px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600;">Cancel</button>
+                <button onclick="addGiftCardSaleToCart()" style="padding: 10px 24px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600;">
+                    <i class="fas fa-cart-plus"></i> Add Gift Card
+                </button>
+            </div>
+        </div>
     </div>
 </div>
