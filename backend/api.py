@@ -1197,7 +1197,9 @@ def get_sales_over_time_discogs_stats():
 
 @app.route('/api/checkout/process', methods=['POST'])
 def process_checkout():
-    """Create a Square payment link for either records or accessories"""
+    """Create a Square payment link for either records or accessories.
+    $0 orders (100% discount or gift-card tender) are persisted without a
+    Square payment link. Negative totals are always rejected."""
     try:
         data = request.json
         items = data.get('items', [])
@@ -1205,25 +1207,35 @@ def process_checkout():
         shipping = data.get('shipping')
         subtotal = data.get('subtotal', 0)
         total = data.get('total', 0)
-        
+
         order_id = str(uuid.uuid4())
         date_str = datetime.now().strftime('%Y%m%d')
         random_chars = ''.join(random.choices(string.ascii_uppercase + string.digits, k=4))
         order_number = f"PS-{date_str}-{random_chars}"
-        
-        if not items or total <= 0:
+
+        # An order must have items. A negative total is never valid.
+        if not items:
             return jsonify({'status': 'error', 'error': 'Invalid cart data'}), 400
-        
+        try:
+            total = float(total)
+        except (TypeError, ValueError):
+            return jsonify({'status': 'error', 'error': 'Invalid total'}), 400
+        if total < 0:
+            return jsonify({'status': 'error', 'error': 'Invalid cart data (negative total)'}), 400
+
+        is_zero_order = total <= 0
+
         access_token = os.environ.get('SQUARE_ACCESS_TOKEN')
         location_id = os.environ.get('SQUARE_LOCATION_ID')
-        
-        if not access_token or not location_id:
+
+        # A $0 order needs no Square payment link, so Square config is not required.
+        if not is_zero_order and (not access_token or not location_id):
             return jsonify({'status': 'error', 'error': 'Payment system not configured'}), 500
-        
+
         line_items = []
         item_ids = []
         record_descriptions = []
-        
+
         def trim_string(s, max_length=50):
             if not s:
                 return ''
@@ -1231,7 +1243,7 @@ def process_checkout():
             if len(s) <= max_length:
                 return s
             return s[:max_length-3] + '...'
-        
+
         for item in items:
             if item_type == 'accessory':
                 item_name = item.get('description') or item.get('title', 'Merchandise')
@@ -1252,24 +1264,24 @@ def process_checkout():
                     display_name = f"{artist_name} - {item_name}"
                 else:
                     display_name = item_name
-            
+
             line_items.append({
                 "name": display_name,
                 "quantity": str(item.get('quantity', 1)),
                 "base_price_money": {"amount": int(round(float(item.get('price', 0)) * 100)), "currency": "USD"}
             })
-            
+
             item_id = item.get('copy_id') or item.get('accessory_id') or item.get('id')
             if item_id:
                 item_ids.append(str(item_id))
-        
+
         if shipping and shipping.get('amount', 0) > 0:
             line_items.append({
                 "name": "Shipping",
                 "quantity": "1",
                 "base_price_money": {"amount": int(round(shipping.get('amount', 0) * 100)), "currency": "USD"}
             })
-        
+
         tax_amount = data.get('tax', 0)
         if tax_amount and float(tax_amount) > 0:
             line_items.append({
@@ -1277,40 +1289,45 @@ def process_checkout():
                 "quantity": "1",
                 "base_price_money": {"amount": int(round(float(tax_amount) * 100)), "currency": "USD"}
             })
-        
+
         formatted_note = " || ".join(record_descriptions)
         if len(formatted_note) > 500:
             formatted_note = formatted_note[:497] + "..."
-        
+
         metadata = {'order_id': str(order_id), 'order_number': order_number, 'item_type': item_type, 'item_ids': json.dumps(item_ids)}
-        
+
+        # ----- $0 path: no Square payment link -----
+        if is_zero_order:
+            if item_type != 'accessory':
+                _persist_checkout_order(
+                    order_id, order_number, items, subtotal, data, shipping, total,
+                    square_checkout_id=None, square_order_id=None,
+                    payment_status='paid'
+                )
+            return jsonify({
+                'status': 'success',
+                'checkout_url': None,
+                'order_id': order_id,
+                'order_number': order_number,
+                'square_order_id': None,
+                'zero_total': True
+            }), 200
+
+        # ----- Normal path: Square payment link -----
         headers = {
             'Authorization': f'Bearer {access_token}',
             'Content-Type': 'application/json',
             'Square-Version': '2026-01-22'
         }
-        
-        # ===== DETECT ENVIRONMENT FROM REQUEST =====
-        # Check the request's host/origin to determine where to redirect back
+
         referer = request.headers.get('Referer', '')
         origin = request.headers.get('Origin', '')
         host = request.headers.get('Host', '')
-        
-        # Determine the base URL for redirect
-        if 'localhost' in referer or 'localhost' in origin or 'localhost' in host:
-            # Frontend is running on localhost
-            # Check if it's on port 8000 (common for frontend dev servers)
-            if ':8000' in referer or ':8000' in origin:
-                redirect_url = f"http://localhost:8000/?status=completed&order_id={order_id}"
-            else:
-                # Fallback to localhost:8000
-                redirect_url = f"http://localhost:8000/?status=completed&order_id={order_id}"
-        else:
-            # Production
-            redirect_url = f"https://www.pigstylemusic.com/?status=completed&order_id={order_id}"
 
-        app.logger.info(f"🔀 Redirect URL: {redirect_url}")
-        app.logger.info(f"📋 Referer: {referer}, Origin: {origin}, Host: {host}")
+        if 'localhost' in referer or 'localhost' in origin or 'localhost' in host:
+            redirect_url = f"http://localhost:8000/?status=completed&order_id={order_id}"
+        else:
+            redirect_url = f"https://www.pigstylemusic.com/?status=completed&order_id={order_id}"
 
         payload = {
             "idempotency_key": str(uuid.uuid4()),
@@ -1319,67 +1336,88 @@ def process_checkout():
             "metadata": metadata,
             "checkout_options": {"redirect_url": redirect_url}
         }
-        
-        square_base_url = 'https://connect.squareup.com'
-        response = requests.post(f'{square_base_url}/v2/online-checkout/payment-links', headers=headers, json=payload)
-        
+
+        response = requests.post(
+            'https://connect.squareup.com/v2/online-checkout/payment-links',
+            headers=headers, json=payload
+        )
+
         if response.status_code != 200:
             app.logger.error(f"Square error: {response.status_code} - {response.text}")
             return jsonify({'status': 'error', 'error': 'Failed to create payment link'}), 400
-        
+
         result = response.json()
         payment_link = result.get('payment_link', {})
         checkout_url = payment_link.get('url')
         square_order_id = payment_link.get('order_id')
-        
+
         if not square_order_id or not checkout_url:
             return jsonify({'status': 'error', 'error': 'Missing required data from Square'}), 500
-        
+
         if item_type == 'accessory':
-            return jsonify({'status': 'success', 'checkout_url': checkout_url, 'order_id': order_id, 'order_number': order_number, 'square_order_id': square_order_id}), 200
-        
-        # For records, create order in database
-        conn = get_db()
-        cursor = conn.cursor()
-        
-        shipping_method = shipping.get('method', 'pickup') if shipping else 'pickup'
-        shipping_cost = float(shipping.get('amount', 0)) if shipping else 0
-        
-        try:
-            cursor.execute("BEGIN TRANSACTION")
-            cursor.execute('''
-                INSERT INTO orders (id, order_number, customer_name, customer_email, shipping_method,
-                shipping_address_line1, shipping_address_line2, shipping_city, shipping_state, shipping_zip,
-                shipping_country, shipping_cost, subtotal, tax, total, square_checkout_id, square_order_id,
-                payment_status, order_status, notes, created_at, updated_at, notified, channel)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, 'website')
-            ''', (order_id, order_number, data.get('customer_name', 'Walk-in Customer'), data.get('customer_email', ''),
-                  shipping_method, data.get('address', ''), data.get('apt', ''), data.get('city', ''),
-                  data.get('state', ''), data.get('zip', ''), data.get('country', 'USA'), shipping_cost,
-                  subtotal, data.get('tax', 0), total, payment_link.get('id'), square_order_id, 'pending', 'pending', data.get('notes', '')))
-            
-            for item in items:
-                cursor.execute('''
-                    INSERT INTO order_items (order_id, record_id, record_title, record_artist, record_condition, price_at_time, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                ''', (order_id, item.get('copy_id'), item.get('title'), item.get('artist'), item.get('condition'), float(item.get('price'))))
-            
-            conn.commit()
-            app.logger.info(f"✅ Order {order_id} created successfully")
-        except Exception as e:
-            conn.rollback()
-            app.logger.error(f"Error creating order: {str(e)}")
-            app.logger.error(traceback.format_exc())
-        finally:
-            conn.close()
-        
-        return jsonify({'status': 'success', 'checkout_url': checkout_url, 'order_id': order_id, 'order_number': order_number, 'square_order_id': square_order_id}), 200
-        
+            return jsonify({
+                'status': 'success', 'checkout_url': checkout_url,
+                'order_id': order_id, 'order_number': order_number,
+                'square_order_id': square_order_id
+            }), 200
+
+        _persist_checkout_order(
+            order_id, order_number, items, subtotal, data, shipping, total,
+            square_checkout_id=payment_link.get('id'),
+            square_order_id=square_order_id,
+            payment_status='pending'
+        )
+
+        return jsonify({
+            'status': 'success', 'checkout_url': checkout_url,
+            'order_id': order_id, 'order_number': order_number,
+            'square_order_id': square_order_id
+        }), 200
+
     except Exception as e:
         app.logger.error(f"Checkout error: {str(e)}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': f'Server error: {str(e)}'}), 500
 
+
+def _persist_checkout_order(order_id, order_number, items, subtotal, data, shipping,
+                            total, square_checkout_id, square_order_id, payment_status):
+    """Insert the order + order_items rows for a record checkout."""
+    conn = get_db()
+    cursor = conn.cursor()
+    shipping_method = shipping.get('method', 'pickup') if shipping else 'pickup'
+    shipping_cost = float(shipping.get('amount', 0)) if shipping else 0
+    try:
+        cursor.execute("BEGIN TRANSACTION")
+        cursor.execute('''
+            INSERT INTO orders (id, order_number, customer_name, customer_email, shipping_method,
+            shipping_address_line1, shipping_address_line2, shipping_city, shipping_state, shipping_zip,
+            shipping_country, shipping_cost, subtotal, tax, total, square_checkout_id, square_order_id,
+            payment_status, order_status, notes, created_at, updated_at, notified, channel)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, 'website')
+        ''', (order_id, order_number, data.get('customer_name', 'Walk-in Customer'),
+              data.get('customer_email', ''), shipping_method, data.get('address', ''),
+              data.get('apt', ''), data.get('city', ''), data.get('state', ''), data.get('zip', ''),
+              data.get('country', 'USA'), shipping_cost, subtotal, data.get('tax', 0), total,
+              square_checkout_id, square_order_id, payment_status,
+              'completed' if payment_status == 'paid' else 'pending',
+              data.get('notes', '')))
+
+        for item in items:
+            cursor.execute('''
+                INSERT INTO order_items (order_id, record_id, record_title, record_artist, record_condition, price_at_time, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ''', (order_id, item.get('copy_id'), item.get('title'), item.get('artist'),
+                  item.get('condition'), float(item.get('price') or 0)))
+
+        conn.commit()
+        app.logger.info(f"✅ Order {order_id} created (payment_status={payment_status})")
+    except Exception as e:
+        conn.rollback()
+        app.logger.error(f"Error creating order: {str(e)}")
+        app.logger.error(traceback.format_exc())
+    finally:
+        conn.close()
 
 # ==================== SQUARE TERMINAL ENDPOINTS ====================
 
@@ -13626,34 +13664,22 @@ def filter_records():
         'count': len(records)
     })
 
+
 @app.route('/api/gift-card/adjust', methods=['POST'])
 @login_required
 def gift_card_adjust():
     """
-    Add or remove credit on a gift card.
-
-    If the code does not yet exist as a gift card, this activates it.
-    If it exists, this adjusts the existing balance up or down.
-
-    Every write is recorded as source_type = 'gift_card' with a signed amount:
-      positive = credit added
-      negative = credit removed
-
-    Body:
-      {
-        "code": "GC-ABC123",
-        "delta": 25.00,             # positive = add, negative = remove
-        "recipient_name": "Jane",   # required on first activation
-        "reason": "Customer refund" # optional, appended to description
-      }
-
-    Refuses if the resulting balance would be < 0.
+    Add or remove credit on a gift card. Activates the card if it doesn't exist.
+    Every write is a journal_entries_simple row (source_type='gift_card').
+    If `reference_id` is provided and an entry already exists for it, the
+    previous result is returned unchanged (idempotent retry).
     """
     try:
         data = request.json or {}
         code = (data.get('code') or '').upper().strip()
         reason = (data.get('reason') or '').strip()
         recipient_name = (data.get('recipient_name') or '').strip()
+        reference_id = (data.get('reference_id') or '').strip()
 
         if not code:
             return jsonify({'status': 'error', 'error': 'code is required'}), 400
@@ -13669,98 +13695,100 @@ def gift_card_adjust():
         conn = get_db()
         cursor = conn.cursor()
 
-        # Does this card already exist?
+        # ----- Idempotency: return prior result for a reused reference_id -----
+        if reference_id:
+            cursor.execute('''
+                SELECT id, source_id, amount, description
+                FROM journal_entries_simple
+                WHERE source_type = 'gift_card' AND reference_id = ?
+                LIMIT 1
+            ''', (reference_id,))
+            prior = cursor.fetchone()
+            if prior:
+                cursor.execute('''
+                    SELECT COALESCE(SUM(amount), 0) AS balance
+                    FROM journal_entries_simple
+                    WHERE source_id = ? AND source_type IN ('gift_card', 'gift_card_redeem')
+                ''', (prior['source_id'],))
+                bal = float(cursor.fetchone()['balance']) / 100.0
+                conn.close()
+                return jsonify({
+                    'status': 'success',
+                    'message': 'Already processed (idempotent replay)',
+                    'code': prior['source_id'],
+                    'is_new_card': False,
+                    'delta': float(prior['amount']) / 100.0,
+                    'previous_balance': bal - float(prior['amount']) / 100.0,
+                    'new_balance': bal,
+                    'entry_id': prior['id'],
+                    'idempotent_replay': True
+                })
+
         cursor.execute('''
             SELECT id, description FROM journal_entries_simple
-            WHERE source_type = 'gift_card' AND source_id = ?
-            LIMIT 1
+            WHERE source_type = 'gift_card' AND source_id = ? LIMIT 1
         ''', (code,))
         existing = cursor.fetchone()
         is_new_card = existing is None
 
         if is_new_card and not recipient_name:
             conn.close()
-            return jsonify({
-                'status': 'error',
-                'error': 'recipient_name is required when activating a new card'
-            }), 400
+            return jsonify({'status': 'error',
+                            'error': 'recipient_name is required when activating a new card'}), 400
 
-        # Current balance (0 for a new card)
         cursor.execute('''
             SELECT COALESCE(SUM(amount), 0) AS balance
             FROM journal_entries_simple
-            WHERE source_id = ?
-              AND source_type IN ('gift_card', 'gift_card_redeem')
+            WHERE source_id = ? AND source_type IN ('gift_card', 'gift_card_redeem')
         ''', (code,))
         current_balance = float(cursor.fetchone()['balance']) / 100.0
 
         new_balance = current_balance + delta
         if new_balance < 0:
             conn.close()
-            return jsonify({
-                'status': 'error',
-                'error': f'Cannot remove ${abs(delta):.2f}. '
-                         f'Card balance is only ${current_balance:.2f}.'
-            }), 400
+            return jsonify({'status': 'error',
+                            'error': f'Cannot remove ${abs(delta):.2f}. Card balance is only ${current_balance:.2f}.'}), 400
 
-        # Accounts
-        cursor.execute('SELECT id FROM accounts WHERE code = ?', ('2015',))
+        cursor.execute("SELECT id FROM accounts WHERE code = '2015'")
         liability = cursor.fetchone()
-        if not liability:
-            conn.close()
-            return jsonify({'status': 'error', 'error': 'Account 2015 not found'}), 500
-
-        cursor.execute('SELECT id FROM accounts WHERE code = ?', ('1015',))
+        cursor.execute("SELECT id FROM accounts WHERE code = '1015'")
         cash = cursor.fetchone()
-        if not cash:
+        if not liability or not cash:
             conn.close()
-            return jsonify({'status': 'error', 'error': 'Account 1015 not found'}), 500
+            return jsonify({'status': 'error', 'error': 'Gift card accounts not found'}), 500
 
         today = datetime.now().strftime('%Y-%m-%d')
         amount_cents = int(round(abs(delta) * 100))
         signed_amount = amount_cents if delta > 0 else -amount_cents
 
-        # Two sides of the entry. For additions: cash in, liability up.
-        # For removals: liability down, cash out.
         if is_new_card:
             description = f"{recipient_name} | {code} | ${delta:.2f} | NEW GIFT CARD"
-            if reason:
-                description += f" | {reason}"
-            post_from_id = cash['id']
-            post_to_id = liability['id']
+            if reason: description += f" | {reason}"
+            post_from_id, post_to_id = cash['id'], liability['id']
         else:
             direction = 'ADD' if delta > 0 else 'REMOVE'
             description = f"{code} | {direction} | ${abs(delta):.2f}"
-            if reason:
-                description += f" | {reason}"
-
+            if reason: description += f" | {reason}"
             if delta > 0:
-                post_from_id = cash['id']
-                post_to_id = liability['id']
+                post_from_id, post_to_id = cash['id'], liability['id']
             else:
-                post_from_id = liability['id']
-                post_to_id = cash['id']
+                post_from_id, post_to_id = liability['id'], cash['id']
 
-        # Every change is stored as source_type = 'gift_card'.
-        cursor.execute('''
-            INSERT INTO journal_entries_simple (
-                transaction_date,
-                description,
-                source_type,
-                source_id,
-                post_from,
-                post_to,
-                amount,
-                created_at
-            ) VALUES (?, ?, 'gift_card', ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ''', (
-            today,
-            description,
-            code,
-            post_from_id,
-            post_to_id,
-            signed_amount
-        ))
+        try:
+            cursor.execute('''
+                INSERT INTO journal_entries_simple (
+                    transaction_date, description, source_type, source_id,
+                    post_from, post_to, amount, reference_id, created_at
+                ) VALUES (?, ?, 'gift_card', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ''', (today, description, code, post_from_id, post_to_id,
+                  signed_amount, reference_id or None))
+        except sqlite3.IntegrityError:
+            # reference_id is unique — another request already wrote it.
+            conn.rollback()
+            conn.close()
+            return jsonify({'status': 'success',
+                            'message': 'Already processed (idempotent replay)',
+                            'code': code, 'idempotent_replay': True}), 200
 
         entry_id = cursor.lastrowid
         conn.commit()
@@ -13768,16 +13796,10 @@ def gift_card_adjust():
 
         return jsonify({
             'status': 'success',
-            'message': (
-                f'Activated card {code} with ${delta:.2f}'
-                if is_new_card
-                else f'{"Added" if delta > 0 else "Removed"} ${abs(delta):.2f}'
-            ),
-            'code': code,
-            'is_new_card': is_new_card,
-            'delta': delta,
-            'previous_balance': current_balance,
-            'new_balance': new_balance,
+            'message': (f'Activated card {code} with ${delta:.2f}' if is_new_card
+                        else f'{"Added" if delta > 0 else "Removed"} ${abs(delta):.2f}'),
+            'code': code, 'is_new_card': is_new_card, 'delta': delta,
+            'previous_balance': current_balance, 'new_balance': new_balance,
             'entry_id': entry_id
         })
 
@@ -13785,7 +13807,6 @@ def gift_card_adjust():
         app.logger.error(f'Gift card adjust error: {str(e)}')
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
-
 
 @app.route('/api/gift-card/balance/<code>', methods=['GET'])
 def get_gift_card_balance(code):
