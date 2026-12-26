@@ -3,8 +3,8 @@
 (function() {
     'use strict';
 
-    const API_BASE = window.location.hostname === 'localhost'
-        ? 'http://localhost:5000'
+    const API_BASE = ['localhost', '127.0.0.1'].includes(window.location.hostname)
+        ? 'http://127.0.0.1:5000'
         : 'https://www.pigstylemusic.com';
 
     console.log('📀 Add Records API_BASE:', API_BASE);
@@ -447,169 +447,9 @@
         return report;
     }
 
-    // ==================== PRICING REPORT ====================
+    // ==================== PRICING PROGRESS ====================
 
-    function renderPricingReport(reports, purchaseId) {
-        let panel = document.getElementById('add-pricing-report');
-
-        if (!panel) {
-            panel = document.createElement('div');
-            panel.id = 'add-pricing-report';
-
-            const progress = document.getElementById('add-price-progress');
-            if (progress && progress.parentNode) {
-                progress.parentNode.insertBefore(panel, progress.nextSibling);
-            } else {
-                const status = document.getElementById('add-status');
-                if (status && status.parentNode) {
-                    status.parentNode.insertBefore(panel, status.nextSibling);
-                } else {
-                    document.body.appendChild(panel);
-                }
-            }
-        }
-
-        const priced = reports.filter(r => r.status === 'PRICED').length;
-        const failed = reports.length - priced;
-
-        const rows = reports.map(r => {
-            const detail = r.status === 'PRICED'
-                ? `AENT retail $${Number(r.aentRetail).toFixed(2)}; ` +
-                  `quality ${r.qualityPercent}%; saved $${Number(r.proposedPrice).toFixed(2)}`
-                : r.reason;
-
-            const match = r.match
-                ? `${r.match.artist || ''} - ${r.match.title || ''} (${r.match.catno || ''})`
-                : '';
-
-            const attempts = (r.diagnostics || []).map(d =>
-                `${d.identifier}: HTTP ${d.httpStatus === null ? '—' : d.httpStatus}; ${d.result || ''}`
-            ).join('\n');
-
-            return `
-                <tr style="border-bottom:1px solid #ddd;">
-                    <td style="padding:6px;">#${r.id}</td>
-                    <td style="padding:6px;">${escapeHtml(r.artist)} - ${escapeHtml(r.title)}</td>
-                    <td style="padding:6px;color:${r.status === 'PRICED' ? '#155724' : '#721c24'};font-weight:bold;">
-                        ${r.status}
-                    </td>
-                    <td style="padding:6px;">${r.proposedPrice !== null ? '$' + Number(r.proposedPrice).toFixed(2) : '—'}</td>
-                    <td style="padding:6px;white-space:pre-wrap;min-width:250px;">
-                        ${escapeHtml(detail)}
-                        ${match ? `<div style="color:#666;font-size:11px;margin-top:4px;">Match: ${escapeHtml(match)}</div>` : ''}
-                        ${attempts ? `<details style="margin-top:5px;"><summary>Lookup attempts</summary><pre style="white-space:pre-wrap;font-size:10px;">${escapeHtml(attempts)}</pre></details>` : ''}
-                    </td>
-                </tr>
-            `;
-        }).join('');
-
-        panel.innerHTML = `
-            <div style="border:1px solid #ccc;border-radius:6px;padding:12px;margin:12px 0;background:#fff;">
-                <div style="font-weight:bold;font-size:15px;margin-bottom:8px;">
-                    Batch #${purchaseId} pricing report
-                </div>
-                <div style="margin-bottom:10px;">
-                    <span style="color:#155724;font-weight:bold;">${priced} priced</span>
-                    &nbsp;|&nbsp;
-                    <span style="color:#721c24;font-weight:bold;">${failed} failed</span>
-                    &nbsp;|&nbsp;
-                    ${reports.length} total records
-                </div>
-                <div style="overflow-x:auto;">
-                    <table style="width:100%;border-collapse:collapse;font-size:12px;">
-                        <thead>
-                            <tr style="background:#f1f1f1;text-align:left;">
-                                <th style="padding:6px;">ID</th>
-                                <th style="padding:6px;">Record</th>
-                                <th style="padding:6px;">Result</th>
-                                <th style="padding:6px;">Price</th>
-                                <th style="padding:6px;">Explanation</th>
-                            </tr>
-                        </thead>
-                        <tbody>${rows}</tbody>
-                    </table>
-                </div>
-                <button type="button" id="add-pricing-copy-report"
-                    style="margin-top:10px;padding:7px 12px;cursor:pointer;">
-                    Copy full diagnostic report
-                </button>
-            </div>
-        `;
-
-        const copyButton = document.getElementById('add-pricing-copy-report');
-
-        if (copyButton) {
-            copyButton.addEventListener('click', async () => {
-                const text = reports.map(r => {
-                    const lines = [
-                        `#${r.id} ${r.artist} - ${r.title}`,
-                        `Result: ${r.status}`,
-                        `Reason: ${r.reason}`,
-                        `UPC: ${r.barcode || '(missing)'}`,
-                        `Catalog: ${r.catalog_number || '(missing)'}`,
-                        `AENT retail: ${r.aentRetail ?? '(none)'}`,
-                        `AENT wholesale: ${r.aentWholesale ?? '(none)'}`,
-                        `Quality index: ${r.qualityIndex ?? '(none)'}`,
-                        `Quality percentage: ${r.qualityPercent ?? '(none)'}`,
-                        `Proposed price: ${r.proposedPrice ?? '(none)'}`,
-                        `Matched by: ${r.matchedBy || '(none)'}`,
-                        `Match: ${JSON.stringify(r.match || null)}`,
-                        'Lookup attempts:'
-                    ];
-
-                    (r.diagnostics || []).forEach(d => {
-                        lines.push(
-                            `  ${d.identifier}: HTTP ${d.httpStatus}; ${d.result}; ` +
-                            `response=${JSON.stringify(d.response)}`
-                        );
-                    });
-
-                    return lines.join('\n');
-                }).join('\n\n------------------------------\n\n');
-
-                try {
-                    await navigator.clipboard.writeText(text);
-                    showStatus('Full pricing report copied to clipboard', 'success', 5000);
-                } catch (err) {
-                    console.error('Clipboard copy failed:', err);
-                    console.log('FULL PRICING REPORT:\n' + text);
-                    showStatus('Clipboard unavailable. Full report is in the browser console.', 'warning', 8000);
-                }
-            });
-        }
-
-        console.group(`AENT pricing report — batch #${purchaseId}`);
-        console.table(reports.map(r => ({
-            id: r.id,
-            artist: r.artist,
-            title: r.title,
-            status: r.status,
-            price: r.proposedPrice,
-            reason: r.reason
-        })));
-        reports.forEach(r => {
-            if (r.status !== 'PRICED') {
-                console.group(`Failed record #${r.id}`);
-                console.error(r.reason);
-                console.log('Lookup diagnostics:', r.diagnostics);
-                console.groupEnd();
-            }
-        });
-        console.groupEnd();
-    }
-
-    function escapeHtml(value) {
-        return String(value === null || value === undefined ? '' : value)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#039;');
-    }
-
-    // ==================== PRICE ALL (BATCH) ====================
-
-    function setPriceProgress(current, total) {
+    function setPriceProgress(current, total, detail) {
         const wrap = document.getElementById('add-price-progress');
         const bar = document.getElementById('add-price-progress-bar');
         const text = document.getElementById('add-price-progress-text');
@@ -622,10 +462,23 @@
         }
 
         wrap.style.display = 'block';
+
         const pct = Math.round((current / total) * 100);
         bar.style.width = pct + '%';
-        text.textContent = `Pricing… ${current} / ${total}`;
+
+        const base = `Pricing… ${current} / ${total}`;
+        text.textContent = detail ? `${base} — ${detail}` : base;
+
+        // Keep progress text readable and visible.
+        text.style.color = '#222';
+        text.style.background = '#fff';
+        text.style.fontWeight = '600';
+        text.style.whiteSpace = 'normal';
+        text.style.overflowWrap = 'anywhere';
+        text.style.padding = '5px';
     }
+
+    // ==================== PRICE ALL (BATCH) ====================
 
     window.priceAllWithAent = async function() {
         if (priceAllRunning) {
@@ -649,9 +502,6 @@
             btn.disabled = true;
             btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Pricing…';
         }
-
-        const reportPanel = document.getElementById('add-pricing-report');
-        if (reportPanel) reportPanel.remove();
 
         showStatus(`⏳ Loading batch #${purchaseId}…`, 'info', 30000);
 
@@ -721,7 +571,7 @@
         console.log(`Starting AENT pricing for all ${batchRecords.length} records in batch #${purchaseId}`);
 
         lastPricingReport = [];
-        setPriceProgress(0, batchRecords.length);
+        setPriceProgress(0, batchRecords.length, 'Starting…');
 
         showStatus(
             `⏳ Pricing all ${batchRecords.length} records in batch #${purchaseId}…`,
@@ -733,17 +583,20 @@
             for (let i = 0; i < batchRecords.length; i++) {
                 const rec = batchRecords[i];
 
-                setPriceProgress(i, batchRecords.length);
-
                 console.group(`Pricing record ${i + 1}/${batchRecords.length}: #${rec.id}`);
+
+                // Display which album is currently being processed.
+                setPriceProgress(
+                    i,
+                    batchRecords.length,
+                    `Working on #${rec.id} ${rec.artist || 'Unknown'} - ${rec.title || ''}…`
+                );
 
                 let report;
 
                 try {
                     report = await priceOneRecord(rec);
                 } catch (err) {
-                    // Defensive catch: even an unexpected programming error
-                    // must produce a visible report entry.
                     report = {
                         id: rec.id,
                         artist: rec.artist || 'Unknown',
@@ -762,13 +615,25 @@
                 console.log('Record result:', report);
                 console.groupEnd();
 
-                setPriceProgress(i + 1, batchRecords.length);
+                // Show this album's result immediately in the existing progress line.
+                const recordName =
+                    `#${report.id} ${report.artist || 'Unknown'} - ${report.title || ''}`;
+
+                let resultText;
+
+                if (report.status === 'PRICED') {
+                    resultText =
+                        `${recordName}: PRICED $${Number(report.proposedPrice).toFixed(2)}`;
+                } else {
+                    resultText =
+                        `${recordName}: FAILED — ${report.reason || 'Unknown error'}`;
+                }
+
+                setPriceProgress(i + 1, batchRecords.length, resultText);
             }
 
         } finally {
-            setPriceProgress(batchRecords.length, batchRecords.length);
-            setTimeout(() => setPriceProgress(0, 0), 1500);
-
+            // Leave the last result visible after completion.
             priceAllRunning = false;
 
             if (btn) {
@@ -780,17 +645,12 @@
         const successCount = lastPricingReport.filter(r => r.status === 'PRICED').length;
         const failCount = lastPricingReport.length - successCount;
 
-        renderPricingReport(lastPricingReport, purchaseId);
+        console.log(
+            `Batch #${purchaseId}: ${successCount} priced, ${failCount} failed, ${lastPricingReport.length} total`
+        );
 
-        let msg = `💰 Priced ${successCount} of ${lastPricingReport.length} record(s) in batch #${purchaseId}`;
-
-        if (failCount > 0) {
-            msg += ` — ${failCount} failed. See the detailed pricing report below.`;
-        }
-
-        showStatus(msg, failCount > 0 ? 'warning' : 'success', 15000);
-
-        // Refresh records after pricing so displayed prices match the database.
+        // Do not replace the progress line with a final report or summary.
+        // The last album's result remains visible.
         await loadRecentRecords();
     };
 
