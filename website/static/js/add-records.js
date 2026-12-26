@@ -1,4 +1,3 @@
-
 (function() {
     'use strict';
 
@@ -127,6 +126,37 @@
         text.style.whiteSpace = 'normal';
         text.style.overflowWrap = 'anywhere';
         text.style.padding = '5px';
+    }
+
+    // ==================== PRICING LOG ====================
+
+    function clearPriceLog() {
+        const el = document.getElementById('add-price-log');
+        if (!el) return;
+        el.innerHTML = '';
+        el.style.display = 'none';
+    }
+
+    function appendPriceLog(recordId, artist, title, ok, message) {
+        const el = document.getElementById('add-price-log');
+        if (!el) return;
+
+        el.style.display = 'block';
+
+        const line = document.createElement('div');
+        line.style.padding = '2px 4px';
+        line.style.borderBottom = '1px solid #eee';
+        line.style.color = ok ? '#155724' : '#721c24';
+        line.style.background = ok ? '#eaf7ee' : '#fdecea';
+        line.style.whiteSpace = 'pre-wrap';
+        line.style.overflowWrap = 'anywhere';
+
+        const prefix = ok ? '✅' : '❌';
+        line.textContent =
+            `${prefix} #${recordId} ${artist || 'Unknown'} - ${title || ''} — ${message}`;
+
+        el.appendChild(line);
+        el.scrollTop = el.scrollHeight;   // auto-scroll to newest
     }
 
     // ==================== AENT LOOKUP ====================
@@ -520,6 +550,9 @@
         console.log(`Starting AENT pricing for ${batchRecords.length} records in batch #${purchaseId}`);
 
         setPriceProgress(0, currentBatchTotal, 'Starting…');
+        clearPriceLog();
+        appendPriceLog('—', '', '', true,
+            `Batch #${purchaseId}: starting pricing of ${batchRecords.length} records`);
 
         try {
             for (let i = 0; i < batchRecords.length; i++) {
@@ -576,6 +609,27 @@
                         currentBatchPosition,
                         currentBatchTotal,
                         `${name}: FAILED — ${report.reason}${aentInfo}`
+                    );
+                }
+
+                // Append to persistent log so each result is visible in real time
+                if (report.status === 'PRICED') {
+                    appendPriceLog(
+                        report.id,
+                        report.artist,
+                        report.title,
+                        true,
+                        `SAVED $${Number(report.proposedPrice).toFixed(2)} ` +
+                        `(AENT retail $${Number(report.aentRetail).toFixed(2)}, ` +
+                        `quality ${report.qualityPercent}%)`
+                    );
+                } else {
+                    appendPriceLog(
+                        report.id,
+                        report.artist,
+                        report.title,
+                        false,
+                        report.reason
                     );
                 }
             }
