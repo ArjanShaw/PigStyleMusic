@@ -2222,6 +2222,68 @@ def api_get_checkout_status(checkout_id):
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
+@app.route('/api/aent/price', methods=['GET'])
+def aent_price():
+    """Look up AENT retail and wholesale prices by UPC or catalog number."""
+
+    upc = ''.join(
+        ch for ch in request.args.get('upc', '') if ch.isdigit()
+    )
+    catno = request.args.get('catno', '').strip()
+
+    if not upc and not catno:
+        return jsonify({
+            'status': 'error',
+            'error': 'Provide a UPC or catalog number'
+        }), 400
+
+    if not os.path.exists(AENT_INDEX_FILE):
+        return jsonify({
+            'status': 'error',
+            'error': 'AENT catalog index is not available'
+        }), 409
+
+    try:
+        conn = sqlite3.connect(
+            f'file:{AENT_INDEX_FILE}?mode=ro',
+            uri=True,
+            timeout=10
+        )
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+
+        if upc:
+            cur.execute("""
+                SELECT catno, artist, title, upc, wholesale, retail
+                FROM aent
+                WHERE upc = ?
+                LIMIT 10
+            """, (upc,))
+        else:
+            cur.execute("""
+                SELECT catno, artist, title, upc, wholesale, retail
+                FROM aent
+                WHERE LOWER(TRIM(catno)) = LOWER(TRIM(?))
+                LIMIT 10
+            """, (catno,))
+
+        results = [dict(row) for row in cur.fetchall()]
+        conn.close()
+
+        return jsonify({
+            'status': 'success',
+            'results': results
+        })
+
+    except Exception as e:
+        app.logger.error(f'AENT price lookup error: {e}')
+        app.logger.error(traceback.format_exc())
+        return jsonify({
+            'status': 'error',
+            'error': str(e)
+        }), 500
+
+
 @app.route('/api/square/terminal/checkout/<checkout_id>/cancel', methods=['POST'])
 @login_required
 @role_required(['admin'])
