@@ -137,7 +137,28 @@
         );
     }
 
-    // ==================== PRICING LOG ====================
+    // Push a live step message into the visible progress bar.
+    // This is what makes each AENT attempt show up in real time.
+    function setLookupStep(recordId, artist, title, message) {
+        const text = document.getElementById('add-price-progress-text');
+
+        if (text) {
+            text.textContent =
+                `Pricing… ${currentBatchPosition} / ${currentBatchTotal} — ` +
+                `#${recordId} ${artist || 'Unknown'} - ${title || ''} | ${message}`;
+            text.style.color = '#222';
+            text.style.background = '#fff';
+            text.style.fontWeight = '600';
+            text.style.whiteSpace = 'normal';
+            text.style.overflowWrap = 'anywhere';
+            text.style.padding = '5px';
+        }
+
+        // Also mirror into the optional log element if present.
+        appendStepLog(recordId, message);
+    }
+
+    // ==================== PRICING LOG (OPTIONAL) ====================
 
     function clearPriceLog() {
         const el = document.getElementById('add-price-log');
@@ -165,7 +186,7 @@
             `${prefix} #${recordId} ${artist || 'Unknown'} - ${title || ''} — ${message}`;
 
         el.appendChild(line);
-        el.scrollTop = el.scrollHeight;   // auto-scroll to newest
+        el.scrollTop = el.scrollHeight;
     }
 
     function appendStepLog(recordId, message) {
@@ -189,7 +210,7 @@
 
     // ==================== AENT LOOKUP ====================
 
-    async function fetchAentRetailPrice(catno, upc) {
+    async function fetchAentRetailPrice(catno, upc, recordId, artist, title) {
         const attempts = [];
         const cleanUpc = String(upc || '').trim();
         const cleanCatno = String(catno || '').trim();
@@ -218,6 +239,8 @@
         const diagnostics = [];
 
         if (!attempts.length) {
+            setLookupStep(recordId, artist, title,
+                'AENT: no UPC and no catalog number to look up');
             return {
                 success: false,
                 reason: 'Missing UPC/barcode and catalog number',
@@ -239,10 +262,10 @@
             diagnostics.push(detail);
 
             try {
-                appendStepLog(
-                    window.__currentPriceRecordId,
-                    `AENT lookup → ${attempt.label}`
-                );
+                // Show "trying X" BEFORE the network call so the user
+                // sees what we're waiting on.
+                setLookupStep(recordId, artist, title,
+                    `AENT lookup → ${attempt.label} …`);
 
                 console.log(`🔍 AENT lookup: ${attempt.label}`);
 
@@ -261,20 +284,15 @@
                     detail.response = data;
                 } catch (err) {
                     detail.result = `Invalid JSON: ${responseText}`;
-                    appendStepLog(
-                        window.__currentPriceRecordId,
-                        `${attempt.label} → invalid JSON (HTTP ${resp.status})`
-                    );
+                    setLookupStep(recordId, artist, title,
+                        `${attempt.label} → HTTP ${resp.status}, invalid JSON`);
                     continue;
                 }
 
                 if (!resp.ok) {
                     detail.result = `HTTP ${resp.status}: ${data.error || responseText}`;
-                    appendStepLog(
-                        window.__currentPriceRecordId,
-                        `${attempt.label} → HTTP ${resp.status}: ${data.error || responseText}`
-                    );
-
+                    setLookupStep(recordId, artist, title,
+                        `${attempt.label} → HTTP ${resp.status}: ${data.error || responseText}`);
                     if (resp.status === 409) {
                         return {
                             success: false,
@@ -287,28 +305,22 @@
 
                 if (data.status !== 'success') {
                     detail.result = data.error || `API status: ${data.status}`;
-                    appendStepLog(
-                        window.__currentPriceRecordId,
-                        `${attempt.label} → API status ${data.status}: ${data.error || ''}`
-                    );
+                    setLookupStep(recordId, artist, title,
+                        `${attempt.label} → API status ${data.status}: ${data.error || ''}`);
                     continue;
                 }
 
                 if (!Array.isArray(data.results)) {
                     detail.result = 'Response is missing results array';
-                    appendStepLog(
-                        window.__currentPriceRecordId,
-                        `${attempt.label} → response missing results array`
-                    );
+                    setLookupStep(recordId, artist, title,
+                        `${attempt.label} → response missing results array`);
                     continue;
                 }
 
                 if (!data.results.length) {
                     detail.result = 'No AENT match';
-                    appendStepLog(
-                        window.__currentPriceRecordId,
-                        `${attempt.label} → no AENT match`
-                    );
+                    setLookupStep(recordId, artist, title,
+                        `${attempt.label} → no AENT match`);
                     continue;
                 }
 
@@ -328,38 +340,31 @@
                 if (retail === null) {
                     matchedWithoutRetail = attempt.label;
                     detail.result = 'Match found, but retail price is missing';
-                    appendStepLog(
-                        window.__currentPriceRecordId,
-                        `${attempt.label} → match (${r.artist} - ${r.title}) but retail is missing`
-                    );
+                    setLookupStep(recordId, artist, title,
+                        `${attempt.label} → match "${r.artist} - ${r.title}" but retail is missing`);
                     continue;
                 }
 
                 if (!Number.isFinite(retail) || retail <= 0) {
                     detail.result = `Invalid retail price: ${r.retail}`;
-                    appendStepLog(
-                        window.__currentPriceRecordId,
-                        `${attempt.label} → invalid retail price: ${r.retail}`
-                    );
+                    setLookupStep(recordId, artist, title,
+                        `${attempt.label} → invalid retail price: ${r.retail}`);
                     continue;
                 }
 
                 if (wholesale !== null && !Number.isFinite(wholesale)) {
                     detail.result = `Invalid wholesale price: ${r.wholesale}`;
-                    appendStepLog(
-                        window.__currentPriceRecordId,
-                        `${attempt.label} → invalid wholesale price: ${r.wholesale}`
-                    );
+                    setLookupStep(recordId, artist, title,
+                        `${attempt.label} → invalid wholesale price: ${r.wholesale}`);
                     continue;
                 }
 
                 detail.result = 'MATCH: retail price found';
 
-                appendStepLog(
-                    window.__currentPriceRecordId,
-                    `${attempt.label} → MATCH "${r.artist} - ${r.title}" retail $${retail.toFixed(2)}` +
-                    (wholesale != null ? ` wholesale $${wholesale.toFixed(2)}` : '')
-                );
+                setLookupStep(recordId, artist, title,
+                    `${attempt.label} → MATCH "${r.artist} - ${r.title}" ` +
+                    `retail $${retail.toFixed(2)}` +
+                    (wholesale != null ? ` wholesale $${wholesale.toFixed(2)}` : ''));
 
                 console.log('✅ AENT PRICE FOUND:', {
                     identifier: attempt.label,
@@ -380,10 +385,8 @@
 
             } catch (err) {
                 detail.result = `Request error: ${err.message || String(err)}`;
-                appendStepLog(
-                    window.__currentPriceRecordId,
-                    `${attempt.label} → request error: ${err.message || String(err)}`
-                );
+                setLookupStep(recordId, artist, title,
+                    `${attempt.label} → request error: ${err.message || String(err)}`);
                 console.error('AENT request error:', err);
             }
         }
@@ -392,11 +395,15 @@
             `${d.identifier}: ${d.result || 'No result'}`
         );
 
+        const finalReason = matchedWithoutRetail
+            ? `AENT match found via ${matchedWithoutRetail}, but no retail price was returned`
+            : `No usable AENT price. ${reasons.join(' | ')}`;
+
+        setLookupStep(recordId, artist, title, finalReason);
+
         return {
             success: false,
-            reason: matchedWithoutRetail
-                ? `AENT match found via ${matchedWithoutRetail}, but no retail price was returned`
-                : `No usable AENT price. ${reasons.join(' | ')}`,
+            reason: finalReason,
             diagnostics
         };
     }
@@ -405,8 +412,6 @@
 
     async function priceOneRecord(rec) {
         const recordId = rec.id;
-
-        window.__currentPriceRecordId = recordId;
 
         const report = {
             id: recordId,
@@ -462,7 +467,10 @@
 
             const lookup = await fetchAentRetailPrice(
                 rec.catalog_number,
-                rec.barcode
+                rec.barcode,
+                recordId,
+                rec.artist,
+                rec.title
             );
 
             report.diagnostics = lookup.diagnostics || [];
@@ -554,7 +562,6 @@
 
         } finally {
             pricingInProgress.delete(recordId);
-            window.__currentPriceRecordId = null;
             renderRecent();
         }
 
