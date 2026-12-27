@@ -60,6 +60,11 @@ from ftplib import FTP, error_perm
 import socket as _socket
 import zipfile
 
+import os
+import subprocess
+import tempfile
+import uuid
+from flask import request, jsonify
 
 FTP_HOST = os.environ.get('FTP_HOST', 'ftp.aent.com')
 FTP_USER = os.environ.get('FTP_USER', 'ajrsha')
@@ -2378,6 +2383,56 @@ def aent_price():
     finally:
         if conn is not None:
             conn.close()
+
+
+
+@app.route('/api/print/ql800', methods=['POST'])
+def print_ql800():
+    # Expect multipart/form-data with a 'label' file (PNG)
+    if 'label' not in request.files:
+        return jsonify({'status': 'error', 'error': 'No label file provided'}), 400
+
+    file = request.files['label']
+    if not file:
+        return jsonify({'status': 'error', 'error': 'Empty file'}), 400
+
+    # Optional: copies, page size override
+    copies = request.form.get('copies', '1')
+    page_size = request.form.get('page_size', '38X1')
+
+    # Save to a temp file
+    tmp_dir = tempfile.gettempdir()
+    tmp_path = os.path.join(tmp_dir, f'ql800_{uuid.uuid4().hex}.png')
+    file.save(tmp_path)
+
+    try:
+        cmd = [
+            'lp', '-d', 'QL800',
+            '-o', f'PageSize={page_size}',
+            '-n', str(copies),
+            tmp_path
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if result.returncode != 0:
+            return jsonify({
+                'status': 'error',
+                'error': result.stderr.strip() or 'lp failed',
+                'stdout': result.stdout.strip()
+            }), 500
+
+        return jsonify({
+            'status': 'success',
+            'job': result.stdout.strip()
+        })
+    except subprocess.TimeoutExpired:
+        return jsonify({'status': 'error', 'error': 'lp timed out'}), 504
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 @app.route('/api/square/terminal/checkout/<checkout_id>/cancel', methods=['POST'])
 @login_required

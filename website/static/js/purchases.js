@@ -103,6 +103,63 @@
         }
     };
 
+    // QL-800: render label to canvas PNG and POST to backend /api/print/ql800
+    window.printHelloQL800 = async function(purchaseId) {
+        const DPI = 300;
+        const MM_TO_PX = DPI / 25.4;
+        const W = Math.round(38 * MM_TO_PX);   // ≈ 449 px
+        const H = Math.round(100 * MM_TO_PX);  // ≈ 1181 px
+
+        const canvas = document.createElement('canvas');
+        canvas.width = W;
+        canvas.height = H;
+        const ctx = canvas.getContext('2d');
+
+        // White background
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, W, H);
+
+        // Text
+        ctx.fillStyle = '#000000';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        ctx.font = `bold ${Math.round(14 * DPI / 72)}px sans-serif`;
+        ctx.fillText('hello world', W / 2, H / 2 - 30);
+
+        ctx.font = `${Math.round(8 * DPI / 72)}px sans-serif`;
+        ctx.fillStyle = '#555555';
+        ctx.fillText(`Purchase #${purchaseId}`, W / 2, H / 2 + 60);
+
+        // Convert to PNG blob
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+
+        showStatus('🖨️ Sending hello world to QL-800…', 'info');
+
+        const formData = new FormData();
+        formData.append('label', blob, 'label.png');
+        formData.append('page_size', '38X1');
+        formData.append('copies', '1');
+
+        try {
+            const resp = await fetch(`${API_BASE}/api/print/ql800`, {
+                method: 'POST',
+                credentials: 'include',
+                mode: 'cors',
+                body: formData
+            });
+            const data = await resp.json();
+            if (data.status === 'success') {
+                showStatus('✅ Label sent to QL-800', 'success');
+            } else {
+                showStatus('❌ ' + (data.error || 'Print failed'), 'error');
+            }
+        } catch (err) {
+            console.error('QL-800 print error:', err);
+            showStatus('❌ Print error: ' + err.message, 'error');
+        }
+    };
+
     function showStatus(message, type = 'info') {
         let statusDiv = document.getElementById('purchases-status');
         if (!statusDiv) {
@@ -257,13 +314,15 @@
                 ? `<span style="background:#ffe8cc;color:#b35c00;padding:2px 6px;border-radius:4px;font-size:11px;">💸 ${escapeHtml(p.expense_account_name || 'Expense')}</span>`
                 : `<span style="background:#e3f2fd;color:#0b5ed7;padding:2px 6px;border-radius:4px;font-size:11px;">📦 Inventory</span>`;
 
-            // Type-specific action items
             const inventoryActions = !isExpense ? `
                 <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'view')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
                     <i class="fas fa-eye" style="width: 20px; color: #007bff;"></i> View Records
                 </div>
                 <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'print')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
                     <i class="fas fa-print" style="width: 20px; color: #17a2b8;"></i> Print Labels
+                </div>
+                <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'print-ql800')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                    <i class="fas fa-print" style="width: 20px; color: #e83e8c;"></i> Print Labels (QL-800)
                 </div>
                 <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'set-format')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
                     <i class="fas fa-compact-disc" style="width: 20px; color: #e83e8c;"></i> Set Format…
@@ -558,7 +617,6 @@
         row.insertAdjacentHTML('afterend', html);
     }
 
-    // Creates a blank EXPENSE row with a sensible default expense account
     window.purchasesCreate = async function() {
         const accounts = await fetchExpenseAccounts();
         const preferred = accounts.find(a => a.code === '6090')
@@ -636,6 +694,7 @@
         if (action === 'view') await loadPurchaseRecords(purchaseId);
         else if (action === 'upload-bill') uploadPurchaseBill(purchaseId);
         else if (action === 'print') printPurchaseLabels(purchaseId);
+        else if (action === 'print-ql800') printHelloQL800(purchaseId);
         else if (action === 'toggle-payment') {
             const p = purchases.find(x => x.id === purchaseId);
             const cur = p && p.payment_method ? p.payment_method : 'cash';

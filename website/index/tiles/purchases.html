@@ -65,8 +65,24 @@
     </div>
 </div>
 
+<!-- QL-800 POC: off-screen print root, always laid out so visibility toggling works -->
+<div id="ql800-print-root" style="position: absolute; left: -9999px; top: 0;"></div>
+
 <style>
     .purchases-row-action-menu .pa-item:hover { background: #f8f9fa; }
     #purchases-list tr[data-id]:hover { background: #f1f8ff !important; }
     #purchases-search:focus { border-color: #007bff; box-shadow: 0 0 0 3px rgba(0,123,255,0.1); }
+
+    /* QL-800 POC: isolate the label root and size the page to the 38mm roll */
+    @media print {
+        body * { visibility: hidden !important; }
+        #ql800-print-root, #ql800-print-root * { visibility: visible !important; }
+        #ql800-print-root {
+            position: absolute !important;
+            left: 0 !important;
+            top: 0 !important;
+            width: 38mm;
+        }
+        @page { size: 38mm 100mm; margin: 0; }
+    }
 </style>
