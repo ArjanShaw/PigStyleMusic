@@ -103,60 +103,227 @@
         }
     };
 
-    // QL-800: render label to canvas PNG and POST to backend /api/print/ql800
-    window.printHelloQL800 = async function(purchaseId) {
+    // Render ONE label (38mm x 40mm) to a canvas and return a PNG blob
+    async function renderLabelBlob(rec) {
         const DPI = 300;
         const MM_TO_PX = DPI / 25.4;
-        const W = Math.round(38 * MM_TO_PX);   // ≈ 449 px
-        const H = Math.round(100 * MM_TO_PX);  // ≈ 1181 px
+        const LABEL_W_MM = 38;
+        const LABEL_H_MM = 40;
+        const W = Math.round(LABEL_W_MM * MM_TO_PX);   // ≈ 449
+        const H = Math.round(LABEL_H_MM * MM_TO_PX);   // ≈ 472
 
         const canvas = document.createElement('canvas');
         canvas.width = W;
         canvas.height = H;
         const ctx = canvas.getContext('2d');
 
-        // White background
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, W, H);
 
-        // Text
+        const pad = Math.round(3 * MM_TO_PX);
+        const left = pad;
+        const right = W - pad;
+        const maxTextW = right - left;
+
         ctx.fillStyle = '#000000';
+        ctx.textBaseline = 'top';
+
+        // Date (top-right, small gray)
+        if (rec._added_label) {
+            ctx.textAlign = 'right';
+            ctx.font = `${Math.round(6 * DPI / 72)}px sans-serif`;
+            ctx.fillStyle = '#666666';
+            ctx.fillText(rec._added_label, right, pad);
+            ctx.textAlign = 'left';
+            ctx.fillStyle = '#000000';
+        }
+
+        // Artist (bold, larger)
+        let fontPx = Math.round(11 * DPI / 72);
+        ctx.font = `bold ${fontPx}px sans-serif`;
+        const artist = (rec.artist || 'Unknown Artist').toUpperCase();
+        ctx.fillText(fitText(ctx, artist, maxTextW), left, pad);
+
+        // Title (smaller, up to 2 lines)
+        fontPx = Math.round(8 * DPI / 72);
+        ctx.font = `${fontPx}px sans-serif`;
+        const title = rec.title || 'Unknown Title';
+        const titleLines = wrapText(ctx, title, maxTextW, 2);
+        let ty = pad + Math.round(11 * DPI / 72) + 6;
+        for (const line of titleLines) {
+            ctx.fillText(line, left, ty);
+            ty += Math.round(8 * DPI / 72) + 4;
+        }
+
+        // --- bottom area: price + barcode ---
+        // Barcode region: bottom 9mm, full label width minus padding
+        const barcodeHeight = Math.round(9 * MM_TO_PX);          // ~106 px
+        const barcodeTop = H - pad - barcodeHeight;               // y of barcode top
+        const barcodeWidth = maxTextW;                            // full inner width
+
+        // Price: centered, sits just above the barcode
+        const pricePx = Math.round(13 * DPI / 72);
+        ctx.font = `bold ${pricePx}px sans-serif`;
+        const priceStr = rec.store_price && rec.store_price > 0
+            ? '$' + rec.store_price.toFixed(2)
+            : '—';
         ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(priceStr, W / 2, barcodeTop - 4);
 
-        ctx.font = `bold ${Math.round(14 * DPI / 72)}px sans-serif`;
-        ctx.fillText('hello world', W / 2, H / 2 - 30);
+        // Record ID: small gray, centered just below barcode? Put it above price instead
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.font = `${Math.round(6 * DPI / 72)}px monospace`;
+        ctx.fillStyle = '#666666';
+        // place the id just under the title block (small gap) if there's room
+        // (kept above the price so it doesn't collide with the barcode)
+        const idY = barcodeTop - pricePx - Math.round(6 * DPI / 72) - 10;
+        ctx.fillText('#' + rec.id, W / 2, idY);
 
-        ctx.font = `${Math.round(8 * DPI / 72)}px sans-serif`;
-        ctx.fillStyle = '#555555';
-        ctx.fillText(`Purchase #${purchaseId}`, W / 2, H / 2 + 60);
+        // Barcode: full width, fixed height, centered horizontally
+        drawBarcode(ctx, String(rec.id), left, barcodeTop, barcodeWidth, barcodeHeight);
 
-        // Convert to PNG blob
-        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+        // Reset alignment
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
 
-        showStatus('🖨️ Sending hello world to QL-800…', 'info');
+        return await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    }
 
-        const formData = new FormData();
-        formData.append('label', blob, 'label.png');
-        formData.append('page_size', '38X1');
-        formData.append('copies', '1');
-
+    // Draw a Code128 barcode onto ctx at (x,y) with exact width w and height h
+    function drawBarcode(ctx, value, x, y, w, h) {
+        if (!window.JsBarcode) return;
+        const tmp = document.createElement('canvas');
         try {
-            const resp = await fetch(`${API_BASE}/api/print/ql800`, {
-                method: 'POST',
-                credentials: 'include',
-                mode: 'cors',
-                body: formData
+            window.JsBarcode(tmp, value, {
+                format: 'CODE128',
+                width: 2,
+                height: 100,
+                displayValue: false,
+                margin: 0
             });
-            const data = await resp.json();
-            if (data.status === 'success') {
-                showStatus('✅ Label sent to QL-800', 'success');
+            // Stretch to fill the requested width; keep height exact.
+            // (Bars scale horizontally — acceptable for a label.)
+            ctx.drawImage(tmp, x, y, w, h);
+        } catch (e) {
+            console.warn('Barcode render failed:', e);
+        }
+    }
+
+    // Helper: shrink text to fit width
+    function fitText(c, text, maxWidth) {
+        if (c.measureText(text).width <= maxWidth) return text;
+        let t = text;
+        while (t.length > 1 && c.measureText(t + '…').width > maxWidth) {
+            t = t.slice(0, -1);
+        }
+        return t + '…';
+    }
+
+    // Helper: wrap text into up to maxLines lines, truncating last with ellipsis
+    function wrapText(c, text, maxWidth, maxLines) {
+        const words = text.split(/\s+/);
+        const lines = [];
+        let current = '';
+        for (const w of words) {
+            const test = current ? current + ' ' + w : w;
+            if (c.measureText(test).width <= maxWidth) {
+                current = test;
             } else {
-                showStatus('❌ ' + (data.error || 'Print failed'), 'error');
+                if (current) lines.push(current);
+                current = w;
+                if (lines.length === maxLines - 1) break;
             }
+        }
+        if (current) lines.push(current);
+        if (lines.length > maxLines) lines.length = maxLines;
+        const joined = lines.join(' ');
+        if (joined.length < text.length) {
+            let last = lines[lines.length - 1] || '';
+            while (last.length > 1 && c.measureText(last + '…').width > maxWidth) {
+                last = last.slice(0, -1);
+            }
+            lines[lines.length - 1] = last + '…';
+        }
+        return lines;
+    }
+
+    // QL-800: fetch records, render each to its own 38mm x 40mm canvas,
+    // POST one job per label. Each job fits the 38X1 page correctly,
+    // so nothing is scaled down. The QL-800 cuts after each label.
+    window.printQL800Labels = async function(purchaseId) {
+        showStatus('📄 Fetching records for purchase #' + purchaseId + '...', 'info');
+
+        let records = [];
+        try {
+            const url = API_BASE + '/records?batch_id=' + purchaseId + '&status_ids=1,2,3,4&limit=1000';
+            const response = await fetch(url, {
+                credentials: 'include', mode: 'cors',
+                headers: { 'Accept': 'application/json' }
+            });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const data = await response.json();
+            if (data.status !== 'success') throw new Error(data.error || 'Failed to load records');
+            records = data.records || [];
         } catch (err) {
-            console.error('QL-800 print error:', err);
-            showStatus('❌ Print error: ' + err.message, 'error');
+            console.error('QL-800 fetch error:', err);
+            showStatus('❌ Error fetching records: ' + err.message, 'error');
+            return;
+        }
+
+        if (records.length === 0) {
+            showStatus('⚠️ No records found for purchase #' + purchaseId, 'warning');
+            return;
+        }
+
+        // Add _added_label (MM/YY) to each record
+        records = records.map(function(r) {
+            var addedLabel = '';
+            if (r.created_at) {
+                var d = new Date(r.created_at);
+                if (!isNaN(d)) {
+                    var mm = String(d.getMonth() + 1).padStart(2, '0');
+                    var yy = String(d.getFullYear()).slice(-2);
+                    addedLabel = mm + '/' + yy;
+                }
+            }
+            r._added_label = addedLabel;
+            return r;
+        });
+
+        let sent = 0;
+        for (const rec of records) {
+            showStatus('🖨️ Sending label ' + (sent + 1) + ' of ' + records.length + ' to QL-800…', 'info');
+            try {
+                const blob = await renderLabelBlob(rec);
+                const formData = new FormData();
+                formData.append('label', blob, 'label.png');
+                formData.append('page_size', '38X1');
+                formData.append('copies', '1');
+
+                const resp = await fetch(`${API_BASE}/api/print/ql800`, {
+                    method: 'POST',
+                    credentials: 'include',
+                    mode: 'cors',
+                    body: formData
+                });
+                const data = await resp.json();
+                if (data.status === 'success') {
+                    sent++;
+                } else {
+                    showStatus('❌ Label ' + (sent + 1) + ' failed: ' + (data.error || 'Print failed'), 'error');
+                }
+            } catch (err) {
+                console.error('QL-800 print error:', err);
+                showStatus('❌ Label ' + (sent + 1) + ' error: ' + err.message, 'error');
+            }
+        }
+
+        if (sent === records.length) {
+            showStatus('✅ ' + sent + ' label(s) sent to QL-800', 'success');
+        } else {
+            showStatus('⚠️ Sent ' + sent + ' of ' + records.length + ' label(s)', 'warning');
         }
     };
 
@@ -694,7 +861,7 @@
         if (action === 'view') await loadPurchaseRecords(purchaseId);
         else if (action === 'upload-bill') uploadPurchaseBill(purchaseId);
         else if (action === 'print') printPurchaseLabels(purchaseId);
-        else if (action === 'print-ql800') printHelloQL800(purchaseId);
+        else if (action === 'print-ql800') printQL800Labels(purchaseId);
         else if (action === 'toggle-payment') {
             const p = purchases.find(x => x.id === purchaseId);
             const cur = p && p.payment_method ? p.payment_method : 'cash';
