@@ -2261,17 +2261,28 @@ def api_get_checkout_status(checkout_id):
 
 @app.route('/api/aent/price', methods=['GET'])
 def aent_price():
-    """Look up AENT retail and wholesale prices by UPC or catalog number."""
+    """Look up AENT retail and wholesale prices.
+
+    Accepted query parameters (checked in this order):
+      upc     - barcode digits only
+      catno   - catalog number, case-insensitive, trimmed
+      artist  - artist name  (requires title)
+      title   - title        (requires artist)
+
+    Returns the raw rows. The frontend decides match order.
+    """
 
     upc = ''.join(
         ch for ch in request.args.get('upc', '') if ch.isdigit()
     )
     catno = request.args.get('catno', '').strip()
+    artist = request.args.get('artist', '').strip()
+    title = request.args.get('title', '').strip()
 
-    if not upc and not catno:
+    if not upc and not catno and not (artist and title):
         return jsonify({
             'status': 'error',
-            'error': 'Provide a UPC or catalog number'
+            'error': 'Provide a UPC, catalog number, or artist + title'
         }), 400
 
     if not os.path.exists(AENT_INDEX_FILE):
@@ -2280,6 +2291,7 @@ def aent_price():
             'error': 'AENT catalog index is not available'
         }), 409
 
+    conn = None
     try:
         conn = sqlite3.connect(
             f'file:{AENT_INDEX_FILE}?mode=ro',
@@ -2290,15 +2302,16 @@ def aent_price():
         cur = conn.cursor()
 
         if upc:
-            app.logger.info(f"AENT lookup: upc={upc!r}")
+            app.logger.info(f"AENT price lookup: upc={upc!r}")
             cur.execute("""
                 SELECT catno, artist, title, upc, wholesale, retail
                 FROM aent
                 WHERE upc = ?
                 LIMIT 10
             """, (upc,))
-        else:
-            app.logger.info(f"AENT lookup: catno={catno!r}")
+
+        elif catno:
+            app.logger.info(f"AENT price lookup: catno={catno!r}")
             cur.execute("""
                 SELECT catno, artist, title, upc, wholesale, retail
                 FROM aent
@@ -2306,17 +2319,30 @@ def aent_price():
                 LIMIT 10
             """, (catno,))
 
-        results = [dict(row) for row in cur.fetchall()]
-        conn.close()
-
-        if not results:
-            app.logger.warning(
-                f"AENT lookup: NO MATCH for upc={upc!r} catno={catno!r}"
-            )
         else:
             app.logger.info(
-                f"AENT lookup: {len(results)} match(es) for "
-                f"upc={upc!r} catno={catno!r}"
+                f"AENT price lookup: artist={artist!r} title={title!r}"
+            )
+            cur.execute("""
+                SELECT catno, artist, title, upc, wholesale, retail
+                FROM aent
+                WHERE LOWER(TRIM(artist)) = LOWER(TRIM(?))
+                  AND LOWER(TRIM(title))  = LOWER(TRIM(?))
+                LIMIT 10
+            """, (artist, title))
+
+        results = [dict(row) for row in cur.fetchall()]
+
+        if results:
+            app.logger.info(
+                f"AENT price lookup: {len(results)} match(es) "
+                f"for upc={upc!r} catno={catno!r} "
+                f"artist={artist!r} title={title!r}"
+            )
+        else:
+            app.logger.warning(
+                f"AENT price lookup: NO MATCH for upc={upc!r} catno={catno!r} "
+                f"artist={artist!r} title={title!r}"
             )
 
         return jsonify({
@@ -2331,6 +2357,11 @@ def aent_price():
             'status': 'error',
             'error': str(e)
         }), 500
+
+    finally:
+        if conn is not None:
+            conn.close()
+
 
 @app.route('/api/square/terminal/checkout/<checkout_id>/cancel', methods=['POST'])
 @login_required

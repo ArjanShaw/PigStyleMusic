@@ -37,6 +37,13 @@
         <div id="add-price-progress-text" style="font-size: 11px; color: #666; margin-top: 2px;"></div>
     </div>
 
+    <!-- Persistent pricing log: every AENT attempt + result, in order -->
+    <div id="add-price-log"
+         style="display: none; width: 100%; max-height: 260px; overflow-y: auto;
+                border: 1px solid #ddd; border-radius: 6px; background: #fafafa;
+                padding: 6px; font-family: monospace; font-size: 11px; line-height: 1.45;">
+    </div>
+
     <!-- Discogs Search -->
     <div style="display: flex; gap: 10px; width: 100%;">
         <input type="text" id="add-search-input" placeholder="Search Discogs (e.g., pink floyd dark side)" style="flex: 1; padding: 10px; border: 2px solid #ddd; border-radius: 8px; font-size: 14px;">
