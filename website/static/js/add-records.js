@@ -136,7 +136,6 @@
         );
     }
 
-    // Push a live step message into the visible progress bar.
     function setLookupStep(recordId, artist, title, message) {
         const text = document.getElementById('add-price-progress-text');
 
@@ -155,7 +154,7 @@
         appendStepLog(recordId, message);
     }
 
-    // ==================== PRICING LOG (OPTIONAL) ====================
+    // ==================== PRICING LOG ====================
 
     function clearPriceLog() {
         const el = document.getElementById('add-price-log');
@@ -207,14 +206,14 @@
 
     // ==================== AENT LOOKUP ====================
 
-    async function fetchAentRetailPrice(catno, upc, artist, title, recordId) {
+    async function fetchAentRetailPrice(catno, upc, recordId, artist, title) {
         const attempts = [];
-        const cleanUpc = String(upc || '').trim();
+        const cleanUpc = String(upc || '').replace(/[^0-9]/g, '');
         const cleanCatno = String(catno || '').trim();
         const cleanArtist = String(artist || '').trim();
         const cleanTitle = String(title || '').trim();
 
-        if (cleanUpc) {
+        if (cleanUpc && cleanUpc.length >= 8) {
             attempts.push({
                 label: `UPC ${cleanUpc}`,
                 by: 'upc',
@@ -236,6 +235,23 @@
                     url: `${API_BASE}/api/aent/price?catno=${encodeURIComponent(cleanCatno + '.1')}`
                 });
             }
+
+            const noSpace = cleanCatno.replace(/[\s\-]+/g, '');
+            if (noSpace !== cleanCatno && noSpace) {
+                attempts.push({
+                    label: `Catalog ${noSpace} (no spaces/hyphens)`,
+                    by: 'catno',
+                    url: `${API_BASE}/api/aent/price?catno=${encodeURIComponent(noSpace)}`
+                });
+
+                if (!/\.\d+$/.test(noSpace)) {
+                    attempts.push({
+                        label: `Catalog ${noSpace}.1 (no spaces/hyphens)`,
+                        by: 'catno',
+                        url: `${API_BASE}/api/aent/price?catno=${encodeURIComponent(noSpace + '.1')}`
+                    });
+                }
+            }
         }
 
         if (cleanArtist && cleanTitle) {
@@ -254,7 +270,7 @@
 
         if (!attempts.length) {
             setLookupStep(recordId, artist, title,
-                'AENT: no barcode, no catalog number, no artist/title to look up');
+                'AENT: no usable barcode, catalog number, or artist/title to look up');
             return {
                 success: false,
                 reason: 'No identifiers available (missing barcode, catalog number, artist and title)',
@@ -511,9 +527,9 @@
             const lookup = await fetchAentRetailPrice(
                 rec.catalog_number,
                 rec.barcode,
+                recordId,
                 rec.artist,
-                rec.title,
-                recordId
+                rec.title
             );
 
             report.diagnostics = lookup.diagnostics || [];

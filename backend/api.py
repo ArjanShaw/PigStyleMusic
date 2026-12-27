@@ -2320,16 +2320,33 @@ def aent_price():
             """, (catno,))
 
         else:
+            # Extract the first token of the artist name for loose comparison.
+            # "Neil Young"     -> "Neil"
+            # "Waylon*"        -> "Waylon"
+            # "Elvis*"         -> "Elvis"
+            # "John Lennon & Yoko Ono" -> "John"
+            # Used in the LIKE check because AENT stores artists as
+            # "LAST,FIRST" while Discogs gives "First Last".
+            first_token = ''
+            for tok in artist.replace('*', ' ').replace(',', ' ').split():
+                first_token = tok
+                break
+
             app.logger.info(
-                f"AENT price lookup: artist={artist!r} title={title!r}"
+                f"AENT price lookup: artist={artist!r} title={title!r} "
+                f"first_token={first_token!r}"
             )
+
             cur.execute("""
                 SELECT catno, artist, title, upc, wholesale, retail
                 FROM aent
-                WHERE LOWER(TRIM(artist)) = LOWER(TRIM(?))
-                  AND LOWER(TRIM(title))  = LOWER(TRIM(?))
+                WHERE LOWER(TRIM(title)) = LOWER(TRIM(?))
+                  AND (
+                    LOWER(TRIM(artist)) = LOWER(TRIM(?))
+                    OR LOWER(artist) LIKE '%' || LOWER(?) || '%'
+                  )
                 LIMIT 10
-            """, (artist, title))
+            """, (title, artist, first_token))
 
         results = [dict(row) for row in cur.fetchall()]
 
@@ -2361,7 +2378,6 @@ def aent_price():
     finally:
         if conn is not None:
             conn.close()
-
 
 @app.route('/api/square/terminal/checkout/<checkout_id>/cancel', methods=['POST'])
 @login_required
