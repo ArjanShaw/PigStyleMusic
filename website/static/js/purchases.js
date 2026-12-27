@@ -103,26 +103,24 @@
         }
     };
 
-    // Render ONE label (38mm x 40mm) to a canvas and return a PNG blob
-    async function renderLabelBlob(rec) {
-        const DPI = 300;
-        const MM_TO_PX = DPI / 25.4;
-        const LABEL_W_MM = 38;
-        const LABEL_H_MM = 40;
-        const W = Math.round(LABEL_W_MM * MM_TO_PX);   // ≈ 449
-        const H = Math.round(LABEL_H_MM * MM_TO_PX);   // ≈ 472
+    // ------------------------------------------------------------------
+    // QL-800: render ONE PNG per record, zip them, download the ZIP.
+    // Order: newest created_at first (matches the old print workflow).
+    // Filenames are zero-padded so unzipping + printing in name order
+    // reproduces that order.
+    // ------------------------------------------------------------------
 
-        const canvas = document.createElement('canvas');
-        canvas.width = W;
-        canvas.height = H;
-        const ctx = canvas.getContext('2d');
+    const DPI = 300;
+    const MM_TO_PX = DPI / 25.4;
+    const LABEL_W_MM = 38;
+    const LABEL_H_MM = 40;
+    const LABEL_W = Math.round(LABEL_W_MM * MM_TO_PX);   // ≈ 449
+    const LABEL_H = Math.round(LABEL_H_MM * MM_TO_PX);   // ≈ 472
 
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, W, H);
-
+    function drawLabelAt(ctx, rec, y) {
         const pad = Math.round(3 * MM_TO_PX);
         const left = pad;
-        const right = W - pad;
+        const right = LABEL_W - pad;
         const maxTextW = right - left;
 
         ctx.fillStyle = '#000000';
@@ -133,7 +131,7 @@
             ctx.textAlign = 'right';
             ctx.font = `${Math.round(6 * DPI / 72)}px sans-serif`;
             ctx.fillStyle = '#666666';
-            ctx.fillText(rec._added_label, right, pad);
+            ctx.fillText(rec._added_label, right, y + pad);
             ctx.textAlign = 'left';
             ctx.fillStyle = '#000000';
         }
@@ -142,26 +140,23 @@
         let fontPx = Math.round(11 * DPI / 72);
         ctx.font = `bold ${fontPx}px sans-serif`;
         const artist = (rec.artist || 'Unknown Artist').toUpperCase();
-        ctx.fillText(fitText(ctx, artist, maxTextW), left, pad);
+        ctx.fillText(fitText(ctx, artist, maxTextW), left, y + pad);
 
         // Title (smaller, up to 2 lines)
         fontPx = Math.round(8 * DPI / 72);
         ctx.font = `${fontPx}px sans-serif`;
         const title = rec.title || 'Unknown Title';
         const titleLines = wrapText(ctx, title, maxTextW, 2);
-        let ty = pad + Math.round(11 * DPI / 72) + 6;
+        let ty = y + pad + Math.round(11 * DPI / 72) + 6;
         for (const line of titleLines) {
             ctx.fillText(line, left, ty);
             ty += Math.round(8 * DPI / 72) + 4;
         }
 
-        // --- bottom area: price + barcode ---
-        // Barcode region: bottom 9mm, full label width minus padding
-        const barcodeHeight = Math.round(9 * MM_TO_PX);          // ~106 px
-        const barcodeTop = H - pad - barcodeHeight;               // y of barcode top
-        const barcodeWidth = maxTextW;                            // full inner width
+        // Bottom area: price centered, barcode full width
+        const barcodeHeight = Math.round(9 * MM_TO_PX);
+        const barcodeTop = y + LABEL_H - pad - barcodeHeight;
 
-        // Price: centered, sits just above the barcode
         const pricePx = Math.round(13 * DPI / 72);
         ctx.font = `bold ${pricePx}px sans-serif`;
         const priceStr = rec.store_price && rec.store_price > 0
@@ -169,29 +164,46 @@
             : '—';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
-        ctx.fillText(priceStr, W / 2, barcodeTop - 4);
+        ctx.fillText(priceStr, LABEL_W / 2, barcodeTop - 4);
 
-        // Record ID: small gray, centered just below barcode? Put it above price instead
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         ctx.font = `${Math.round(6 * DPI / 72)}px monospace`;
         ctx.fillStyle = '#666666';
-        // place the id just under the title block (small gap) if there's room
-        // (kept above the price so it doesn't collide with the barcode)
         const idY = barcodeTop - pricePx - Math.round(6 * DPI / 72) - 10;
-        ctx.fillText('#' + rec.id, W / 2, idY);
+        ctx.fillText('#' + rec.id, LABEL_W / 2, idY);
 
-        // Barcode: full width, fixed height, centered horizontally
-        drawBarcode(ctx, String(rec.id), left, barcodeTop, barcodeWidth, barcodeHeight);
+        drawBarcode(ctx, String(rec.id), left, barcodeTop, maxTextW, barcodeHeight);
 
-        // Reset alignment
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
+    }
 
+    // Render ONE label to a PNG blob
+    async function renderLabelBlob(rec) {
+        const canvas = document.createElement('canvas');
+        canvas.width = LABEL_W;
+        canvas.height = LABEL_H;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, LABEL_W, LABEL_H);
+        drawLabelAt(ctx, rec, 0);
         return await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
     }
 
-    // Draw a Code128 barcode onto ctx at (x,y) with exact width w and height h
+    function downloadBlob(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        }, 1000);
+    }
+
     function drawBarcode(ctx, value, x, y, w, h) {
         if (!window.JsBarcode) return;
         const tmp = document.createElement('canvas');
@@ -203,15 +215,12 @@
                 displayValue: false,
                 margin: 0
             });
-            // Stretch to fill the requested width; keep height exact.
-            // (Bars scale horizontally — acceptable for a label.)
             ctx.drawImage(tmp, x, y, w, h);
         } catch (e) {
             console.warn('Barcode render failed:', e);
         }
     }
 
-    // Helper: shrink text to fit width
     function fitText(c, text, maxWidth) {
         if (c.measureText(text).width <= maxWidth) return text;
         let t = text;
@@ -221,7 +230,6 @@
         return t + '…';
     }
 
-    // Helper: wrap text into up to maxLines lines, truncating last with ellipsis
     function wrapText(c, text, maxWidth, maxLines) {
         const words = text.split(/\s+/);
         const lines = [];
@@ -249,10 +257,14 @@
         return lines;
     }
 
-    // QL-800: fetch records, render each to its own 38mm x 40mm canvas,
-    // POST one job per label. Each job fits the 38X1 page correctly,
-    // so nothing is scaled down. The QL-800 cuts after each label.
+    // QL-800: fetch records, sort newest-first, render one PNG each,
+    // zip them (zero-padded names preserve order), download the ZIP.
     window.printQL800Labels = async function(purchaseId) {
+        if (typeof window.JSZip === 'undefined') {
+            showStatus('❌ JSZip not loaded. Add the JSZip script to the page and reload.', 'error');
+            return;
+        }
+
         showStatus('📄 Fetching records for purchase #' + purchaseId + '...', 'info');
 
         let records = [];
@@ -277,7 +289,7 @@
             return;
         }
 
-        // Add _added_label (MM/YY) to each record
+        // Add _added_label and sort newest-first (matches old print workflow)
         records = records.map(function(r) {
             var addedLabel = '';
             if (r.created_at) {
@@ -292,39 +304,44 @@
             return r;
         });
 
-        let sent = 0;
-        for (const rec of records) {
-            showStatus('🖨️ Sending label ' + (sent + 1) + ' of ' + records.length + ' to QL-800…', 'info');
-            try {
+        records.sort(function(a, b) {
+            const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
+            const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
+            if (tb !== ta) return tb - ta;           // newest first
+            return (b.id || 0) - (a.id || 0);        // tie-break by id desc
+        });
+
+        showStatus('🖨️ Rendering ' + records.length + ' label(s) into ZIP…', 'info');
+
+        const zip = new JSZip();
+        const pad = String(records.length).length;
+        try {
+            for (let i = 0; i < records.length; i++) {
+                const rec = records[i];
                 const blob = await renderLabelBlob(rec);
-                const formData = new FormData();
-                formData.append('label', blob, 'label.png');
-                formData.append('page_size', '38X1');
-                formData.append('copies', '1');
-
-                const resp = await fetch(`${API_BASE}/api/print/ql800`, {
-                    method: 'POST',
-                    credentials: 'include',
-                    mode: 'cors',
-                    body: formData
-                });
-                const data = await resp.json();
-                if (data.status === 'success') {
-                    sent++;
-                } else {
-                    showStatus('❌ Label ' + (sent + 1) + ' failed: ' + (data.error || 'Print failed'), 'error');
-                }
-            } catch (err) {
-                console.error('QL-800 print error:', err);
-                showStatus('❌ Label ' + (sent + 1) + ' error: ' + err.message, 'error');
+                const num = String(i + 1).padStart(Math.max(3, pad), '0');
+                const safeId = String(rec.id);
+                const name = `${num}-record-${safeId}.png`;
+                zip.file(name, blob);
             }
+        } catch (err) {
+            console.error('Render error:', err);
+            showStatus('❌ Render error: ' + err.message, 'error');
+            return;
         }
 
-        if (sent === records.length) {
-            showStatus('✅ ' + sent + ' label(s) sent to QL-800', 'success');
-        } else {
-            showStatus('⚠️ Sent ' + sent + ' of ' + records.length + ' label(s)', 'warning');
+        let zipBlob;
+        try {
+            zipBlob = await zip.generateAsync({ type: 'blob' });
+        } catch (err) {
+            console.error('Zip error:', err);
+            showStatus('❌ Zip error: ' + err.message, 'error');
+            return;
         }
+
+        const filename = 'pigstyle-purchase-' + purchaseId + '-labels.zip';
+        downloadBlob(zipBlob, filename);
+        showStatus('⬇️ Downloaded ' + filename + ' (' + records.length + ' label(s), newest first)', 'success');
     };
 
     function showStatus(message, type = 'info') {
