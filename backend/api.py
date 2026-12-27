@@ -2259,7 +2259,6 @@ def api_get_checkout_status(checkout_id):
         app.logger.error(f"Error in api_get_checkout_status: {e}")
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
-
 @app.route('/api/aent/price', methods=['GET'])
 def aent_price():
     """Look up AENT retail and wholesale prices by UPC or catalog number."""
@@ -2291,6 +2290,7 @@ def aent_price():
         cur = conn.cursor()
 
         if upc:
+            app.logger.info(f"AENT lookup: upc={upc!r}")
             cur.execute("""
                 SELECT catno, artist, title, upc, wholesale, retail
                 FROM aent
@@ -2298,6 +2298,7 @@ def aent_price():
                 LIMIT 10
             """, (upc,))
         else:
+            app.logger.info(f"AENT lookup: catno={catno!r}")
             cur.execute("""
                 SELECT catno, artist, title, upc, wholesale, retail
                 FROM aent
@@ -2307,6 +2308,16 @@ def aent_price():
 
         results = [dict(row) for row in cur.fetchall()]
         conn.close()
+
+        if not results:
+            app.logger.warning(
+                f"AENT lookup: NO MATCH for upc={upc!r} catno={catno!r}"
+            )
+        else:
+            app.logger.info(
+                f"AENT lookup: {len(results)} match(es) for "
+                f"upc={upc!r} catno={catno!r}"
+            )
 
         return jsonify({
             'status': 'success',
@@ -2320,7 +2331,6 @@ def aent_price():
             'status': 'error',
             'error': str(e)
         }), 500
-
 
 @app.route('/api/square/terminal/checkout/<checkout_id>/cancel', methods=['POST'])
 @login_required
