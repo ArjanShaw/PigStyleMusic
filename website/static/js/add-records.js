@@ -16,8 +16,8 @@
     let lastSearchTerm = '';
 
     const RECENT_LIMIT = 20;
-    const PRICE_PCT_BY_QUALITY_INDEX = [100, 89, 77, 66, 54, 43, 31, 20];
-
+    const PRICE_PCT_BY_QUALITY_INDEX = [100, 80, 64, 51, 41, 33, 26, 21];
+    
     const pricingInProgress = new Set();
     const lastPricingInfo = new Map();
 
