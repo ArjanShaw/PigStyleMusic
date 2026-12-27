@@ -150,8 +150,8 @@
             text.style.overflowWrap = 'anywhere';
             text.style.padding = '5px';
         }
-
-        appendStepLog(recordId, message);
+        // Steps are intentionally NOT logged any more. Only errors and
+        // match provenance go into the persistent log.
     }
 
     // ==================== PRICING LOG ====================
@@ -185,6 +185,7 @@
         el.scrollTop = el.scrollHeight;
     }
 
+    // Kept for compatibility, but the lookup loop no longer calls it.
     function appendStepLog(recordId, message) {
         const el = document.getElementById('add-price-log');
         if (!el) return;
@@ -280,6 +281,7 @@
         }
 
         let matchedWithoutRetail = null;
+        let anyUnexpectedError = false;
 
         for (const attempt of attempts) {
             const detail = {
@@ -294,9 +296,6 @@
             diagnostics.push(detail);
 
             try {
-                setLookupStep(recordId, artist, title,
-                    `AENT lookup → ${attempt.label} …`);
-
                 console.log(`🔍 AENT lookup: ${attempt.label}`);
 
                 const resp = await fetch(attempt.url, {
@@ -314,17 +313,15 @@
                     detail.response = data;
                 } catch (err) {
                     detail.result = `Invalid JSON: ${responseText}`;
+                    anyUnexpectedError = true;
                     matchPath.push({ attempt: attempt.label, result: 'invalid JSON' });
-                    setLookupStep(recordId, artist, title,
-                        `${attempt.label} → HTTP ${resp.status}, invalid JSON`);
                     continue;
                 }
 
                 if (!resp.ok) {
                     detail.result = `HTTP ${resp.status}: ${data.error || responseText}`;
+                    anyUnexpectedError = true;
                     matchPath.push({ attempt: attempt.label, result: `HTTP ${resp.status}` });
-                    setLookupStep(recordId, artist, title,
-                        `${attempt.label} → HTTP ${resp.status}: ${data.error || responseText}`);
                     if (resp.status === 409) {
                         return {
                             success: false,
@@ -338,25 +335,21 @@
 
                 if (data.status !== 'success') {
                     detail.result = data.error || `API status: ${data.status}`;
+                    anyUnexpectedError = true;
                     matchPath.push({ attempt: attempt.label, result: `API status ${data.status}` });
-                    setLookupStep(recordId, artist, title,
-                        `${attempt.label} → API status ${data.status}: ${data.error || ''}`);
                     continue;
                 }
 
                 if (!Array.isArray(data.results)) {
                     detail.result = 'Response is missing results array';
+                    anyUnexpectedError = true;
                     matchPath.push({ attempt: attempt.label, result: 'missing results' });
-                    setLookupStep(recordId, artist, title,
-                        `${attempt.label} → response missing results array`);
                     continue;
                 }
 
                 if (!data.results.length) {
                     detail.result = 'No AENT match';
                     matchPath.push({ attempt: attempt.label, result: 'no match' });
-                    setLookupStep(recordId, artist, title,
-                        `${attempt.label} → no AENT match`);
                     continue;
                 }
 
@@ -376,25 +369,22 @@
                 if (retail === null) {
                     matchedWithoutRetail = attempt.label;
                     detail.result = 'Match found, but retail price is missing';
+                    anyUnexpectedError = true;
                     matchPath.push({ attempt: attempt.label, result: 'match, retail missing' });
-                    setLookupStep(recordId, artist, title,
-                        `${attempt.label} → match "${r.artist} - ${r.title}" but retail is missing`);
                     continue;
                 }
 
                 if (!Number.isFinite(retail) || retail <= 0) {
                     detail.result = `Invalid retail price: ${r.retail}`;
+                    anyUnexpectedError = true;
                     matchPath.push({ attempt: attempt.label, result: `invalid retail ${r.retail}` });
-                    setLookupStep(recordId, artist, title,
-                        `${attempt.label} → invalid retail price: ${r.retail}`);
                     continue;
                 }
 
                 if (wholesale !== null && !Number.isFinite(wholesale)) {
                     detail.result = `Invalid wholesale price: ${r.wholesale}`;
+                    anyUnexpectedError = true;
                     matchPath.push({ attempt: attempt.label, result: `invalid wholesale ${r.wholesale}` });
-                    setLookupStep(recordId, artist, title,
-                        `${attempt.label} → invalid wholesale price: ${r.wholesale}`);
                     continue;
                 }
 
@@ -409,12 +399,6 @@
                     retail,
                     wholesale
                 });
-
-                setLookupStep(recordId, artist, title,
-                    `${attempt.label} → MATCH "${r.artist} - ${r.title}" ` +
-                    `(AENT catno ${r.catno}, UPC ${r.upc}) ` +
-                    `retail $${retail.toFixed(2)}` +
-                    (wholesale != null ? ` wholesale $${wholesale.toFixed(2)}` : ''));
 
                 console.log('✅ AENT PRICE FOUND:', {
                     identifier: attempt.label,
@@ -440,9 +424,8 @@
 
             } catch (err) {
                 detail.result = `Request error: ${err.message || String(err)}`;
+                anyUnexpectedError = true;
                 matchPath.push({ attempt: attempt.label, result: `request error: ${err.message || String(err)}` });
-                setLookupStep(recordId, artist, title,
-                    `${attempt.label} → request error: ${err.message || String(err)}`);
                 console.error('AENT request error:', err);
             }
         }
@@ -455,13 +438,12 @@
             ? `AENT match found via ${matchedWithoutRetail}, but no retail price was returned`
             : `No usable AENT price. ${reasons.join(' | ')}`;
 
-        setLookupStep(recordId, artist, title, finalReason);
-
         return {
             success: false,
             reason: finalReason,
             diagnostics,
-            matchPath
+            matchPath,
+            anyUnexpectedError
         };
     }
 
@@ -485,9 +467,10 @@
             qualityPercent: null,
             matchedBy: null,
             matchedByKind: null,
-            matchPath: [],
             match: null,
-            diagnostics: []
+            matchPath: [],
+            diagnostics: [],
+            anyUnexpectedError: false
         };
 
         if (pricingInProgress.has(recordId)) {
@@ -514,11 +497,6 @@
             report.qualityIndex = qi;
             report.qualityPercent = PRICE_PCT_BY_QUALITY_INDEX[qi];
 
-            appendStepLog(
-                recordId,
-                `condition quality index ${qi} → ${report.qualityPercent}%`
-            );
-
             setWorkingDetail(
                 `#${recordId} ${rec.artist || 'Unknown'} - ${rec.title || ''} | ` +
                 `quality ${report.qualityPercent}% | looking up AENT…`
@@ -534,6 +512,7 @@
 
             report.diagnostics = lookup.diagnostics || [];
             report.matchPath = lookup.matchPath || [];
+            report.anyUnexpectedError = !!lookup.anyUnexpectedError;
 
             if (lookup.success) {
                 report.aentRetail = lookup.price;
@@ -560,12 +539,6 @@
 
             const proposed = computeProposedPrice(lookup.price, qi);
             report.proposedPrice = proposed;
-
-            appendStepLog(
-                recordId,
-                `proposed price $${proposed.toFixed(2)} ` +
-                `(${report.qualityPercent}% of retail $${Number(lookup.price).toFixed(2)})`
-            );
 
             const pct = profitPct(proposed, lookup.cost);
 
@@ -620,6 +593,10 @@
 
         } catch (err) {
             report.reason = err.message || String(err);
+            // A save failure or unexpected throw is always "unexpected".
+            if (report.status !== 'FAILED' || !report.matchPath.some(p => p.result === 'no match')) {
+                report.anyUnexpectedError = true;
+            }
             console.error(`❌ Pricing failed for #${recordId}:`, err);
 
         } finally {
@@ -710,18 +687,12 @@
 
         setPriceProgress(0, currentBatchTotal, 'Starting…');
         clearPriceLog();
-        appendPriceLog('—', '', '', true,
-            `Batch #${purchaseId}: starting pricing of ${batchRecords.length} records`);
 
         try {
             for (let i = 0; i < batchRecords.length; i++) {
                 const rec = batchRecords[i];
 
                 currentBatchPosition = i + 1;
-
-                console.group(
-                    `Pricing ${currentBatchPosition}/${currentBatchTotal}: #${rec.id} ${rec.artist || ''} - ${rec.title || ''}`
-                );
 
                 setPriceProgress(
                     currentBatchPosition,
@@ -742,15 +713,14 @@
                         reason: `Unexpected exception: ${err.stack || err.message || String(err)}`,
                         diagnostics: [],
                         matchPath: [],
-                        proposedPrice: null
+                        proposedPrice: null,
+                        anyUnexpectedError: true
                     };
 
                     console.error('Unexpected pricing exception:', err);
                 }
 
                 lastPricingReport.push(report);
-                console.log('Final record result:', report);
-                console.groupEnd();
 
                 const name = `#${report.id} ${report.artist || 'Unknown'} - ${report.title || ''}`;
 
@@ -774,29 +744,42 @@
                     );
                 }
 
+                // ---- Persistent log: provenance on success, errors only ----
+
                 if (report.status === 'PRICED') {
-                    const how =
-                        `matched by ${report.matchedBy}` +
-                        (report.matchedByKind ? ` (${report.matchedByKind})` : '');
+                    // One compact line: kind | AENT match terms | % | final price
+                    const kind = report.matchedByKind || 'unknown';
+                    const m = report.match || {};
+                    let terms;
+
+                    if (kind === 'upc') {
+                        terms = `AENT upc ${m.upc}`;
+                    } else if (kind === 'catno') {
+                        terms = `AENT catno ${m.catno}`;
+                    } else if (kind === 'artist_title') {
+                        terms = `AENT artist "${m.artist}" title "${m.title}"`;
+                    } else {
+                        terms = `AENT ${m.artist || ''} - ${m.title || ''}`;
+                    }
+
                     appendPriceLog(
                         report.id,
                         report.artist,
                         report.title,
                         true,
-                        `SAVED $${Number(report.proposedPrice).toFixed(2)} ` +
-                        `(AENT retail $${Number(report.aentRetail).toFixed(2)}, ` +
-                        `quality ${report.qualityPercent}%, ${how})`
+                        `matched by ${kind} → ${terms} | ` +
+                        `${report.qualityPercent}% of $${Number(report.aentRetail).toFixed(2)} ` +
+                        `→ $${Number(report.proposedPrice).toFixed(2)}`
                     );
-                } else {
-                    const trail = (report.matchPath || [])
-                        .map(p => `${p.attempt} → ${p.result}`)
-                        .join(' ; ');
+
+                } else if (report.anyUnexpectedError) {
+                    // Only surface failures that are not a plain "no AENT match".
                     appendPriceLog(
                         report.id,
                         report.artist,
                         report.title,
                         false,
-                        report.reason + (trail ? ` [tried: ${trail}]` : '')
+                        `ERROR: ${report.reason}`
                     );
                 }
             }
@@ -810,11 +793,23 @@
             }
         }
 
-        const successCount = lastPricingReport.filter(r => r.status === 'PRICED').length;
-        const failCount = lastPricingReport.length - successCount;
+        const priced = lastPricingReport.filter(r => r.status === 'PRICED').length;
+        const failed = lastPricingReport.length - priced;
+        const unexpected = lastPricingReport.filter(
+            r => r.status !== 'PRICED' && r.anyUnexpectedError
+        ).length;
+        const plainNoMatch = failed - unexpected;
 
         console.log(
-            `Batch #${purchaseId}: ${successCount} priced, ${failCount} failed`
+            `Batch #${purchaseId}: ${priced} priced, ${failed} failed ` +
+            `(${unexpected} unexpected, ${plainNoMatch} no-match)`
+        );
+
+        // Batch summary at the bottom of the log.
+        appendPriceLog(
+            '—', '', '', unexpected === 0,
+            `Batch #${purchaseId} complete: ${priced} priced, ${plainNoMatch} no AENT match` +
+            (unexpected > 0 ? `, ${unexpected} UNEXPECTED ERROR${unexpected === 1 ? '' : 'S'}` : '')
         );
 
         await loadRecentRecords();
