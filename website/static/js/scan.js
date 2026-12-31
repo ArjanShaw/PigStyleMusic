@@ -15,6 +15,7 @@
     const URGENCY_KEY = 'pigstyle_scan_urgency_mode';
     const IGNORE_EMPTY_KEY = 'pigstyle_scan_ignore_empty';
     const SEARCH_KEY = 'pigstyle_scan_location_search';
+    const SPEAK_KEY = 'pigstyle_scan_speak';
 
     const LEAF_ORDER = ['lt', 'rt', 'lb', 'rb'];
 
@@ -130,6 +131,15 @@
         localStorage.setItem(IGNORE_EMPTY_KEY, on ? '1' : '0');
     }
 
+    // ===== SPEAK MODE STATE =====
+    function isSpeakEnabled() {
+        return localStorage.getItem(SPEAK_KEY) !== '0'; // default on
+    }
+
+    function setSpeakEnabled(on) {
+        localStorage.setItem(SPEAK_KEY, on ? '1' : '0');
+    }
+
     // ===== LOCATION SEARCH STATE =====
     function getSearchTerm() {
         return (localStorage.getItem(SEARCH_KEY) || '').trim();
@@ -223,6 +233,7 @@
                             <th style="padding: 6px 8px; text-align: left; color: #333;">Title</th>
                             <th style="padding: 6px 8px; text-align: left; color: #333;">Location</th>
                             <th style="padding: 6px 8px; text-align: right; color: #333;">Last Seen</th>
+                            <th style="padding: 6px 8px; text-align: center; color: #333; width: 40px;"></th>
                         </tr>
                     </thead>
                     <tbody>
@@ -239,6 +250,9 @@
                     <td style="padding: 6px 8px; color: #333;">${r.title}</td>
                     <td style="padding: 6px 8px; color: #28a745; font-weight: 500;">📍 ${locationName}</td>
                     <td style="padding: 6px 8px; text-align: right; color: #666; font-size: 12px;">${lastSeen}</td>
+                    <td style="padding: 6px 8px; text-align: center;">
+                        <button onclick="scanDeleteRecord(${r.id})" style="background: none; border: none; color: #dc3545; cursor: pointer; font-size: 14px;" title="Delete record">🗑️</button>
+                    </td>
                 </tr>
             `;
         });
@@ -683,11 +697,13 @@
                 // Speak: artist only, with "sold" appended when the record
                 // was reactivated from a sold status. Display above is
                 // unchanged; only the spoken text is trimmed.
-                const spokenText = wasReactivated
-                    ? `${data.record.artist || 'Unknown artist'} sold`
-                    : `${data.record.artist || 'Unknown artist'}`;
+                if (isSpeakEnabled()) {
+                    const spokenText = wasReactivated
+                        ? `${data.record.artist || 'Unknown artist'} sold`
+                        : `${data.record.artist || 'Unknown artist'}`;
 
-                speak(spokenText);
+                    speak(spokenText);
+                }
 
                 playSound('success');
 
@@ -763,6 +779,50 @@
         }
     }
 
+    // ===== DELETE RECORD =====
+    // Uses DELETE /records/<id> — the existing backend endpoint.
+    window.scanDeleteRecord = async function(recordId) {
+        if (!confirm('Delete this record?')) return;
+
+        try {
+            const response = await fetch(`${API_BASE}/records/${recordId}`, {
+                method: 'DELETE',
+                credentials: 'include',
+                headers: getHeaders()
+            });
+
+            let data;
+            const rawBody = await response.text();
+
+            try {
+                data = JSON.parse(rawBody);
+            } catch (parseErr) {
+                throw new Error(
+                    `Non-JSON response (HTTP ${response.status}) — body: ${rawBody.slice(0, 500)}`
+                );
+            }
+
+            if (!response.ok || data.status !== 'success') {
+                throw new Error(data.error || `HTTP ${response.status}`);
+            }
+
+            recentlyScanned = recentlyScanned.filter(r => r.id !== recordId);
+            saveRecentScans();
+            renderRecords();
+            updateCounter();
+
+            const label = data.artist
+                ? `${data.artist}${data.title ? ' - ' + data.title : ''}`
+                : `Record #${recordId}`;
+
+            showStatus(`🗑️ Deleted: ${label}`, 'info');
+
+        } catch (err) {
+            console.error('Delete error:', err);
+            showStatus(`❌ ${err.message}`, 'error');
+        }
+    };
+
     // ===== PLAY SOUND =====
     function playSound(type) {
         try {
@@ -819,6 +879,7 @@
         const nextBtn = document.getElementById('scan-next-btn');
         const urgencyToggle = document.getElementById('scan-urgency-toggle');
         const ignoreEmptyToggle = document.getElementById('scan-ignore-empty-toggle');
+        const speakToggle = document.getElementById('scan-speak-toggle');
         const searchInput = document.getElementById('scan-location-search');
 
         if (searchInput) {
@@ -844,6 +905,16 @@
                 setIgnoreEmpty(this.checked);
                 rebuildLocationSelect();
                 selectTopOfOrder();
+
+                if (scanInput && !scanInput.disabled) scanInput.focus();
+            });
+        }
+
+        if (speakToggle) {
+            speakToggle.checked = isSpeakEnabled();
+
+            speakToggle.addEventListener('change', function() {
+                setSpeakEnabled(this.checked);
 
                 if (scanInput && !scanInput.disabled) scanInput.focus();
             });
@@ -961,6 +1032,7 @@
             if (t === prevBtn || t === nextBtn) return;
             if (t === urgencyToggle) return;
             if (t === ignoreEmptyToggle) return;
+            if (t === speakToggle) return;
             if (t === searchInput) return;
 
             if (e.key.length === 1 || e.key === 'Enter') {
