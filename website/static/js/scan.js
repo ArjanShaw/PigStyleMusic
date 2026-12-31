@@ -2,26 +2,25 @@
 (function() {
     'use strict';
 
-    let locations = [];          // ALL locations (parents + leaves)
-    let leafLocations = [];      // deepest-generation only (navigable)
+    let locations = [];
+    let leafLocations = [];
     let recentlyScanned = [];
-    let locationIndexCache = {}; // Track next index per location
-    let locationLastSeen = {};   // location_id -> latest_last_seen (ISO string or null)
-    let parentIds = new Set();   // ids that are referenced as parent_id by someone
-    let scanInFlight = false;    // guard against double-submit / freeze
+    let locationIndexCache = {};
+    let locationLastSeen = {};
+    let parentIds = new Set();
+    let scanInFlight = false;
+
     const MAX_RECENT = 100;
     const STORAGE_KEY = 'pigstyle_recent_scans';
     const URGENCY_KEY = 'pigstyle_scan_urgency_mode';
     const IGNORE_EMPTY_KEY = 'pigstyle_scan_ignore_empty';
     const SEARCH_KEY = 'pigstyle_scan_location_search';
 
-    // Preferred leaf order within a bin. Anything not listed sorts after,
-    // alphabetically. Compared case-insensitively on the leaf name.
     const LEAF_ORDER = ['lt', 'rt', 'lb', 'rb'];
 
     // ===== API BASE URL =====
-    const API_BASE = window.location.hostname === 'localhost' 
-        ? 'http://localhost:5000' 
+    const API_BASE = window.location.hostname === 'localhost'
+        ? 'http://localhost:5000'
         : 'https://www.pigstylemusic.com';
 
     function getHeaders() {
@@ -31,7 +30,7 @@
         return headers;
     }
 
-    // ===== LOAD RECENT SCANS FROM LOCALSTORAGE =====
+    // ===== LOAD RECENT SCANS =====
     function loadRecentScans() {
         try {
             const stored = localStorage.getItem(STORAGE_KEY);
@@ -45,7 +44,7 @@
         return [];
     }
 
-    // ===== SAVE RECENT SCANS TO LOCALSTORAGE =====
+    // ===== SAVE RECENT SCANS =====
     function saveRecentScans() {
         try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(recentlyScanned));
@@ -72,20 +71,20 @@
     }
 
     // ===== FORMAT RELATIVE TIME =====
-    // Compact "how long ago" for the selected-location display.
-    // Returns "never" if timestamp is null/undefined.
     function formatRelative(timestamp) {
         if (!timestamp) return 'never';
+
         let t;
         try {
             t = Date.parse(timestamp);
         } catch (e) {
             return 'never';
         }
+
         if (isNaN(t)) return 'never';
 
         const diffMs = Date.now() - t;
-        if (diffMs < 0) return 'just now'; // clock skew
+        if (diffMs < 0) return 'just now';
 
         const min = Math.floor(diffMs / 60000);
         if (min < 1) return 'just now';
@@ -138,6 +137,7 @@
 
     function setSearchTerm(term) {
         const v = (term || '').trim();
+
         if (v) {
             localStorage.setItem(SEARCH_KEY, v);
         } else {
@@ -153,10 +153,14 @@
         list.innerHTML = '<div style="text-align: center; padding: 20px; color: #888;">Loading records...</div>';
 
         try {
-            const response = await fetch(`${API_BASE}/records?status_ids=2,3,4&limit=100&order_by=last_seen&order_dir=DESC`, {
-                credentials: 'include',
-                headers: getHeaders()
-            });
+            const response = await fetch(
+                `${API_BASE}/records?status_ids=2,3,4&limit=100&order_by=last_seen&order_dir=DESC`,
+                {
+                    credentials: 'include',
+                    headers: getHeaders()
+                }
+            );
+
             const data = await response.json();
 
             if (data.status === 'success' && data.records && data.records.length > 0) {
@@ -169,21 +173,24 @@
                     location_id: r.location_id,
                     barcode: r.barcode
                 }));
-                
+
                 data.records.forEach(r => {
                     if (r.location_id) {
                         const currentMax = locationIndexCache[r.location_id] || 0;
+
                         if (r.location_index && r.location_index > currentMax) {
                             locationIndexCache[r.location_id] = r.location_index;
                         }
                     }
                 });
-                
+
                 saveRecentScans();
                 renderRecords();
+
             } else {
                 list.innerHTML = '<div style="text-align: center; padding: 20px; color: #999;">No records found</div>';
             }
+
         } catch (err) {
             console.error('Error loading last seen records:', err);
             list.innerHTML = `<div style="text-align: center; padding: 20px; color: #dc3545;">Error: ${err.message}</div>`;
@@ -224,7 +231,7 @@
         recentlyScanned.forEach((r, i) => {
             const locationName = r.location_name || '—';
             const lastSeen = formatTimestamp(r.last_seen);
-            
+
             html += `
                 <tr style="border-bottom: 1px solid #f0f0f0; ${i % 2 === 0 ? 'background: #fafafa;' : ''}">
                     <td style="padding: 6px 8px; color: #999; font-size: 12px;">${i + 1}</td>
@@ -270,36 +277,50 @@
     function normalCmp(a, b) {
         const aKey = getLocationDisplay(a);
         const bKey = getLocationDisplay(b);
+
         const keyCmp = aKey.localeCompare(bKey, undefined, { numeric: true });
+
         if (keyCmp !== 0) {
             const aParent = a.parent_name || '';
             const bParent = b.parent_name || '';
+
             if (aParent === bParent) {
                 const ra = leafRank(a);
                 const rb = leafRank(b);
+
                 if (ra !== rb) return ra - rb;
-                return getLeafName(a).localeCompare(getLeafName(b), undefined, { numeric: true });
+
+                return getLeafName(a).localeCompare(
+                    getLeafName(b),
+                    undefined,
+                    { numeric: true }
+                );
             }
+
             return keyCmp;
         }
+
         return 0;
     }
 
-    // ===== NAVIGABLE LEAF SET (respects ignore-empty) =====
+    // ===== NAVIGABLE LEAF SET =====
     function getNavigableLocations() {
         if (!isIgnoreEmpty()) return leafLocations;
+
         return leafLocations.filter(loc => (loc.record_count || 0) > 0);
     }
 
     // ===== SEARCH FILTER =====
     function matchesSearch(loc, term) {
         if (!term) return true;
+
         const needle = term.toLowerCase();
         const hay = (getLocationDisplay(loc) || '').toLowerCase();
+
         return hay.indexOf(needle) !== -1;
     }
 
-    // ===== GET LOCATION ORDER (leaves only) =====
+    // ===== GET LOCATION ORDER =====
     function getLocationOrder() {
         const term = getSearchTerm();
         let base = [...getNavigableLocations()];
@@ -314,7 +335,9 @@
 
         const seenValue = (loc) => {
             const raw = locationLastSeen[loc.id];
+
             if (!raw) return -Infinity;
+
             const t = Date.parse(raw);
             return isNaN(t) ? -Infinity : t;
         };
@@ -322,7 +345,9 @@
         return base.sort((a, b) => {
             const sa = seenValue(a);
             const sb = seenValue(b);
+
             if (sa !== sb) return sa - sb;
+
             return normalCmp(a, b);
         });
     }
@@ -336,6 +361,7 @@
         const sorted = getLocationOrder();
 
         select.innerHTML = '<option value="">-- Select Location --</option>';
+
         sorted.forEach(loc => {
             const opt = document.createElement('option');
             opt.value = loc.id;
@@ -364,6 +390,7 @@
         if (!select) return;
 
         const sorted = getLocationOrder();
+
         if (sorted.length === 0) {
             select.value = '';
             updateLocationPreview();
@@ -382,19 +409,22 @@
         if (!select) return;
 
         const currentId = parseInt(select.value);
+
         if (!currentId) {
             const sorted = getLocationOrder();
+
             if (sorted.length > 0) {
                 select.value = sorted[0].id;
                 updateLocationPreview();
                 updateNavButtons();
             }
+
             return;
         }
 
         const sorted = getLocationOrder();
         const currentIdx = sorted.findIndex(l => l.id === currentId);
-        
+
         if (currentIdx === -1) return;
 
         let newIdx = direction === 'next' ? currentIdx + 1 : currentIdx - 1;
@@ -411,10 +441,11 @@
         const select = document.getElementById('scan-location-select');
         const prevBtn = document.getElementById('scan-prev-btn');
         const nextBtn = document.getElementById('scan-next-btn');
-        
+
         if (!select || !prevBtn || !nextBtn) return;
 
         const currentId = parseInt(select.value);
+
         if (!currentId) {
             prevBtn.disabled = true;
             nextBtn.disabled = true;
@@ -438,11 +469,14 @@
                 credentials: 'include',
                 headers: getHeaders()
             });
+
             const data = await response.json();
+
             if (data.status === 'success') {
                 locations = data.locations || [];
 
                 parentIds = new Set();
+
                 locations.forEach(loc => {
                     if (loc.parent_id !== null && loc.parent_id !== undefined) {
                         parentIds.add(loc.parent_id);
@@ -452,24 +486,28 @@
                 leafLocations = locations.filter(loc => !parentIds.has(loc.id));
 
                 locationLastSeen = {};
+
                 locations.forEach(loc => {
                     locationLastSeen[loc.id] = loc.latest_last_seen || null;
                 });
-                
+
                 rebuildLocationSelect();
-                
+
                 if (isUrgencyMode()) {
                     selectTopOfOrder();
                 } else {
                     const savedLocation = localStorage.getItem('pigstyle_scan_location');
                     const navigable = getLocationOrder();
+
                     if (savedLocation && navigable.some(l => l.id == savedLocation)) {
                         select.value = savedLocation;
                     }
+
                     updateLocationPreview();
                     updateNavButtons();
                 }
             }
+
         } catch (err) {
             console.error('Error loading locations:', err);
         }
@@ -494,6 +532,7 @@
             const count = loc.record_count || 0;
 
             display.textContent = `📍 ${name} · ${rel} · ${count} rec`;
+
             display.title = seenRaw
                 ? `Last scanned: ${formatTimestamp(seenRaw)} · ${count} record(s)`
                 : `Never scanned · ${count} record(s)`;
@@ -501,7 +540,9 @@
             display.style.color = '#28a745';
             input.disabled = false;
             btn.disabled = false;
+
             localStorage.setItem('pigstyle_scan_location', String(locationId));
+
         } else {
             display.textContent = 'No location selected';
             display.title = '';
@@ -509,7 +550,7 @@
             input.disabled = true;
             btn.disabled = true;
         }
-        
+
         updateNavButtons();
     }
 
@@ -519,11 +560,7 @@
         return currentMax + 1;
     }
 
-    // ===== PERFORM SCAN - SINGLE API CALL =====
-    // Searches BOTH active and sold records. If the matched record is sold
-    // (status 3/4), it is set back to active (status 2). The freeze guard
-    // (`scanInFlight`) prevents double-submits and the index cache is only
-    // advanced after a successful server response.
+    // ===== PERFORM SCAN =====
     async function performScan(term) {
         if (scanInFlight) {
             console.warn('Scan already in progress — ignoring duplicate submit');
@@ -534,17 +571,21 @@
         if (!select) return;
 
         const locationId = parseInt(select.value);
+
         if (!locationId) {
             showStatus('Please select a location first', 'warning');
             return;
         }
 
         scanInFlight = true;
+
         const input = document.getElementById('scan-input');
         const submitBtn = document.getElementById('scan-submit-btn');
+
         if (submitBtn) submitBtn.disabled = true;
 
         const statusDiv = document.getElementById('scan-status');
+
         if (statusDiv) {
             statusDiv.style.display = 'block';
             statusDiv.textContent = '⏳ Scanning...';
@@ -564,8 +605,6 @@
                     barcode: term,
                     location_id: locationId,
                     location_index: locationIndex,
-                    // Tell the backend to search all statuses and
-                    // reactivate sold items on match.
                     search_all_statuses: true,
                     reactivate_if_sold: true
                 })
@@ -573,10 +612,13 @@
 
             let data;
             const rawBody = await response.text();
+
             try {
                 data = JSON.parse(rawBody);
             } catch (parseErr) {
-                throw new Error(`Non-JSON response (HTTP ${response.status}) — body: ${rawBody.slice(0, 500)}`);
+                throw new Error(
+                    `Non-JSON response (HTTP ${response.status}) — body: ${rawBody.slice(0, 500)}`
+                );
             }
 
             if (!response.ok) {
@@ -584,8 +626,7 @@
             }
 
             if (data.status === 'success' && data.record) {
-                // Only advance the cache AFTER a confirmed success so a
-                // failed scan doesn't burn an index and desync the counter.
+
                 locationIndexCache[locationId] = locationIndex;
                 locationLastSeen[locationId] = data.record.last_seen || new Date().toISOString();
 
@@ -605,9 +646,11 @@
 
                 recentlyScanned = recentlyScanned.filter(r => r.id !== data.record.id);
                 recentlyScanned.unshift(scanEntry);
+
                 if (recentlyScanned.length > MAX_RECENT) {
                     recentlyScanned = recentlyScanned.slice(0, MAX_RECENT);
                 }
+
                 saveRecentScans();
                 renderRecords();
                 updateCounter();
@@ -631,29 +674,43 @@
                 const prefix = wasReactivated ? '🔄 Reactivated' : '✅';
 
                 if (statusDiv) {
-                    statusDiv.textContent = `${prefix} #${data.record.id}: ${data.record.artist} - ${data.record.title} → ${composedLocation} (Index: ${locationIndex}) at ${timeStr}`;
+                    statusDiv.textContent =
+                        `${prefix} #${data.record.id}: ${data.record.artist} - ${data.record.title} → ${composedLocation} (Index: ${locationIndex}) at ${timeStr}`;
+
                     statusDiv.className = 'status-message status-success';
                 }
+
+                // Speak artist and album title after successful scan.
+                speakRecord(data.record.artist, data.record.title);
+
                 playSound('success');
+
             } else {
                 if (statusDiv) {
-                    statusDiv.textContent = `❌ ${data.error || 'No record found (searched active + sold)'}`;
+                    statusDiv.textContent =
+                        `❌ ${data.error || 'No record found (searched active + sold)'}`;
+
                     statusDiv.className = 'status-message status-error';
                 }
+
                 playSound('error');
             }
+
         } catch (err) {
             console.error('Scan error:', err);
+
             if (statusDiv) {
                 statusDiv.textContent = `❌ ${err.message}`;
                 statusDiv.className = 'status-message status-error';
             }
+
             playSound('error');
+
         } finally {
-            // Always release the guard so the next scan can proceed,
-            // even if the request errored.
             scanInFlight = false;
+
             if (submitBtn) submitBtn.disabled = false;
+
             if (input) setTimeout(() => input.focus(), 100);
         }
     }
@@ -661,26 +718,64 @@
     // ===== SHOW STATUS =====
     function showStatus(message, type) {
         const statusDiv = document.getElementById('scan-status');
+
         if (!statusDiv) return;
+
         statusDiv.style.display = 'block';
         statusDiv.textContent = message;
         statusDiv.className = `status-message status-${type}`;
-        setTimeout(() => { statusDiv.style.display = 'none'; }, 5000);
+
+        setTimeout(() => {
+            statusDiv.style.display = 'none';
+        }, 5000);
+    }
+
+    // ===== SPEAK SCANNED RECORD =====
+    // Browser built-in speech synthesis. No external service required.
+    function speakRecord(artist, title) {
+        if (!('speechSynthesis' in window) ||
+            !('SpeechSynthesisUtterance' in window)) {
+            return;
+        }
+
+        const spokenText =
+            `${artist || 'Unknown artist'}. ${title || 'Unknown title'}.`;
+
+        try {
+            // Cancel previous queued announcements.
+            window.speechSynthesis.cancel();
+
+            const utterance = new SpeechSynthesisUtterance(spokenText);
+
+            utterance.lang = 'en-US';
+            utterance.rate = 1;
+            utterance.pitch = 1;
+
+            window.speechSynthesis.speak(utterance);
+
+        } catch (err) {
+            console.warn('Could not speak scanned record:', err);
+        }
     }
 
     // ===== PLAY SOUND =====
     function playSound(type) {
         try {
             const ctx = new (window.AudioContext || window.webkitAudioContext)();
+
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
+
             osc.connect(gain);
             gain.connect(ctx.destination);
+
             osc.frequency.value = type === 'success' ? 523.25 : 220;
             osc.type = 'sine';
             gain.gain.value = 0.15;
+
             osc.start();
             osc.stop(ctx.currentTime + 0.2);
+
         } catch (e) {}
     }
 
@@ -705,7 +800,7 @@
     // ===== INIT =====
     window.initScan = function() {
         console.log('🔍 Scan/Locate initialized');
-        
+
         loadRecentScans();
         loadLocations();
         loadLastSeenRecords();
@@ -727,20 +822,24 @@
 
         if (urgencyToggle) {
             urgencyToggle.checked = isUrgencyMode();
+
             urgencyToggle.addEventListener('change', function() {
                 setUrgencyMode(this.checked);
                 rebuildLocationSelect();
                 selectTopOfOrder();
+
                 if (scanInput) scanInput.focus();
             });
         }
 
         if (ignoreEmptyToggle) {
             ignoreEmptyToggle.checked = isIgnoreEmpty();
+
             ignoreEmptyToggle.addEventListener('change', function() {
                 setIgnoreEmpty(this.checked);
                 rebuildLocationSelect();
                 selectTopOfOrder();
+
                 if (scanInput && !scanInput.disabled) scanInput.focus();
             });
         }
@@ -751,6 +850,7 @@
                 rebuildLocationSelect();
 
                 const sorted = getLocationOrder();
+
                 if (sorted.length === 1) {
                     locationSelect.value = String(sorted[0].id);
                     updateLocationPreview();
@@ -760,17 +860,22 @@
             searchInput.addEventListener('keydown', function(e) {
                 if (e.key === 'Enter') {
                     e.preventDefault();
+
                     const sorted = getLocationOrder();
+
                     if (sorted.length === 1) {
                         locationSelect.value = String(sorted[0].id);
                         updateLocationPreview();
                     }
+
                     if (scanInput && !scanInput.disabled) scanInput.focus();
                 }
+
                 if (e.key === 'Escape') {
                     this.value = '';
                     setSearchTerm('');
                     rebuildLocationSelect();
+
                     if (scanInput && !scanInput.disabled) scanInput.focus();
                 }
             });
@@ -780,6 +885,7 @@
             locationSelect.addEventListener('change', function() {
                 updateLocationPreview();
                 updateNavButtons();
+
                 if (scanInput) scanInput.focus();
             });
 
@@ -788,8 +894,10 @@
                     'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
                     'Enter', 'Escape', 'Tab', 'Home', 'End', ' '
                 ];
+
                 if (!allowed.includes(e.key)) {
                     e.preventDefault();
+
                     if (scanInput && !scanInput.disabled) scanInput.focus();
                 }
             });
@@ -798,6 +906,7 @@
         if (prevBtn) {
             prevBtn.addEventListener('click', function() {
                 window.scanNav('prev');
+
                 if (scanInput) scanInput.focus();
             });
         }
@@ -805,6 +914,7 @@
         if (nextBtn) {
             nextBtn.addEventListener('click', function() {
                 window.scanNav('next');
+
                 if (scanInput) scanInput.focus();
             });
         }
@@ -823,11 +933,13 @@
                     performScan(this.value.trim());
                 }
             });
+
             setTimeout(() => scanInput.focus(), 300);
         }
 
         [prevBtn, nextBtn].forEach(btn => {
             if (!btn) return;
+
             btn.addEventListener('keydown', function(e) {
                 if (e.key === ' ' || e.key === 'Enter') {
                     e.preventDefault();
@@ -838,12 +950,14 @@
 
         document.addEventListener('keydown', function(e) {
             const t = e.target;
+
             if (t === scanInput) return;
             if (t === locationSelect) return;
             if (t === prevBtn || t === nextBtn) return;
             if (t === urgencyToggle) return;
             if (t === ignoreEmptyToggle) return;
             if (t === searchInput) return;
+
             if (e.key.length === 1 || e.key === 'Enter') {
                 if (scanInput && !scanInput.disabled) scanInput.focus();
             }
@@ -852,17 +966,24 @@
         updateNavButtons();
 
         const actionsDiv = document.querySelector('.scan-actions');
+
         if (actionsDiv) {
             const refreshBtn = document.createElement('button');
+
             refreshBtn.innerHTML = '<i class="fas fa-sync"></i> Refresh';
             refreshBtn.onclick = window.scanRefresh;
-            refreshBtn.style.cssText = 'padding: 8px 16px; background: #007bff; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600; margin-right: 8px;';
+            refreshBtn.style.cssText =
+                'padding: 8px 16px; background: #007bff; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600; margin-right: 8px;';
+
             actionsDiv.prepend(refreshBtn);
 
             const clearBtn = document.createElement('button');
+
             clearBtn.innerHTML = '<i class="fas fa-trash"></i> Clear Recent';
             clearBtn.onclick = window.scanClearRecent;
-            clearBtn.style.cssText = 'padding: 8px 16px; background: #dc3545; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600;';
+            clearBtn.style.cssText =
+                'padding: 8px 16px; background: #dc3545; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600;';
+
             actionsDiv.appendChild(clearBtn);
         }
     };
