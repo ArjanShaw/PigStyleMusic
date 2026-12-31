@@ -103,6 +103,247 @@
         }
     };
 
+    // ------------------------------------------------------------------
+    // QL-800: render ONE PNG per record, zip them, download the ZIP.
+    // Order: newest created_at first (matches the old print workflow).
+    // Filenames are zero-padded so unzipping + printing in name order
+    // reproduces that order.
+    // ------------------------------------------------------------------
+
+    const DPI = 300;
+    const MM_TO_PX = DPI / 25.4;
+    const LABEL_W_MM = 38;
+    const LABEL_H_MM = 40;
+    const LABEL_W = Math.round(LABEL_W_MM * MM_TO_PX);   // ≈ 449
+    const LABEL_H = Math.round(LABEL_H_MM * MM_TO_PX);   // ≈ 472
+
+    function drawLabelAt(ctx, rec, y) {
+        const pad = Math.round(3 * MM_TO_PX);
+        const left = pad;
+        const right = LABEL_W - pad;
+        const maxTextW = right - left;
+
+        ctx.fillStyle = '#000000';
+        ctx.textBaseline = 'top';
+
+        // Date (top-right, small gray)
+        if (rec._added_label) {
+            ctx.textAlign = 'right';
+            ctx.font = `${Math.round(6 * DPI / 72)}px sans-serif`;
+            ctx.fillStyle = '#666666';
+            ctx.fillText(rec._added_label, right, y + pad);
+            ctx.textAlign = 'left';
+            ctx.fillStyle = '#000000';
+        }
+
+        // Artist (bold, larger)
+        let fontPx = Math.round(11 * DPI / 72);
+        ctx.font = `bold ${fontPx}px sans-serif`;
+        const artist = (rec.artist || 'Unknown Artist').toUpperCase();
+        ctx.fillText(fitText(ctx, artist, maxTextW), left, y + pad);
+
+        // Title (smaller, up to 2 lines)
+        fontPx = Math.round(8 * DPI / 72);
+        ctx.font = `${fontPx}px sans-serif`;
+        const title = rec.title || 'Unknown Title';
+        const titleLines = wrapText(ctx, title, maxTextW, 2);
+        let ty = y + pad + Math.round(11 * DPI / 72) + 6;
+        for (const line of titleLines) {
+            ctx.fillText(line, left, ty);
+            ty += Math.round(8 * DPI / 72) + 4;
+        }
+
+        // Bottom area: price centered, barcode full width
+        const barcodeHeight = Math.round(9 * MM_TO_PX);
+        const barcodeTop = y + LABEL_H - pad - barcodeHeight;
+
+        const pricePx = Math.round(13 * DPI / 72);
+        ctx.font = `bold ${pricePx}px sans-serif`;
+        const priceStr = rec.store_price && rec.store_price > 0
+            ? '$' + rec.store_price.toFixed(2)
+            : '—';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(priceStr, LABEL_W / 2, barcodeTop - 4);
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.font = `${Math.round(6 * DPI / 72)}px monospace`;
+        ctx.fillStyle = '#666666';
+        const idY = barcodeTop - pricePx - Math.round(6 * DPI / 72) - 10;
+        ctx.fillText('#' + rec.id, LABEL_W / 2, idY);
+
+        drawBarcode(ctx, String(rec.id), left, barcodeTop, maxTextW, barcodeHeight);
+
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+    }
+
+    // Render ONE label to a PNG blob
+    async function renderLabelBlob(rec) {
+        const canvas = document.createElement('canvas');
+        canvas.width = LABEL_W;
+        canvas.height = LABEL_H;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, LABEL_W, LABEL_H);
+        drawLabelAt(ctx, rec, 0);
+        return await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    }
+
+    function downloadBlob(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        }, 1000);
+    }
+
+    function drawBarcode(ctx, value, x, y, w, h) {
+        if (!window.JsBarcode) return;
+        const tmp = document.createElement('canvas');
+        try {
+            window.JsBarcode(tmp, value, {
+                format: 'CODE128',
+                width: 2,
+                height: 100,
+                displayValue: false,
+                margin: 0
+            });
+            ctx.drawImage(tmp, x, y, w, h);
+        } catch (e) {
+            console.warn('Barcode render failed:', e);
+        }
+    }
+
+    function fitText(c, text, maxWidth) {
+        if (c.measureText(text).width <= maxWidth) return text;
+        let t = text;
+        while (t.length > 1 && c.measureText(t + '…').width > maxWidth) {
+            t = t.slice(0, -1);
+        }
+        return t + '…';
+    }
+
+    function wrapText(c, text, maxWidth, maxLines) {
+        const words = text.split(/\s+/);
+        const lines = [];
+        let current = '';
+        for (const w of words) {
+            const test = current ? current + ' ' + w : w;
+            if (c.measureText(test).width <= maxWidth) {
+                current = test;
+            } else {
+                if (current) lines.push(current);
+                current = w;
+                if (lines.length === maxLines - 1) break;
+            }
+        }
+        if (current) lines.push(current);
+        if (lines.length > maxLines) lines.length = maxLines;
+        const joined = lines.join(' ');
+        if (joined.length < text.length) {
+            let last = lines[lines.length - 1] || '';
+            while (last.length > 1 && c.measureText(last + '…').width > maxWidth) {
+                last = last.slice(0, -1);
+            }
+            lines[lines.length - 1] = last + '…';
+        }
+        return lines;
+    }
+
+    // QL-800: fetch records, sort newest-first, render one PNG each,
+    // zip them (zero-padded names preserve order), download the ZIP.
+    window.printQL800Labels = async function(purchaseId) {
+        if (typeof window.JSZip === 'undefined') {
+            showStatus('❌ JSZip not loaded. Add the JSZip script to the page and reload.', 'error');
+            return;
+        }
+
+        showStatus('📄 Fetching records for purchase #' + purchaseId + '...', 'info');
+
+        let records = [];
+        try {
+            const url = API_BASE + '/records?batch_id=' + purchaseId + '&status_ids=1,2,3,4&limit=1000';
+            const response = await fetch(url, {
+                credentials: 'include', mode: 'cors',
+                headers: { 'Accept': 'application/json' }
+            });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const data = await response.json();
+            if (data.status !== 'success') throw new Error(data.error || 'Failed to load records');
+            records = data.records || [];
+        } catch (err) {
+            console.error('QL-800 fetch error:', err);
+            showStatus('❌ Error fetching records: ' + err.message, 'error');
+            return;
+        }
+
+        if (records.length === 0) {
+            showStatus('⚠️ No records found for purchase #' + purchaseId, 'warning');
+            return;
+        }
+
+        // Add _added_label and sort newest-first (matches old print workflow)
+        records = records.map(function(r) {
+            var addedLabel = '';
+            if (r.created_at) {
+                var d = new Date(r.created_at);
+                if (!isNaN(d)) {
+                    var mm = String(d.getMonth() + 1).padStart(2, '0');
+                    var yy = String(d.getFullYear()).slice(-2);
+                    addedLabel = mm + '/' + yy;
+                }
+            }
+            r._added_label = addedLabel;
+            return r;
+        });
+
+        records.sort(function(a, b) {
+            const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
+            const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
+            if (tb !== ta) return tb - ta;           // newest first
+            return (b.id || 0) - (a.id || 0);        // tie-break by id desc
+        });
+
+        showStatus('🖨️ Rendering ' + records.length + ' label(s) into ZIP…', 'info');
+
+        const zip = new JSZip();
+        const pad = String(records.length).length;
+        try {
+            for (let i = 0; i < records.length; i++) {
+                const rec = records[i];
+                const blob = await renderLabelBlob(rec);
+                const num = String(i + 1).padStart(Math.max(3, pad), '0');
+                const safeId = String(rec.id);
+                const name = `${num}-record-${safeId}.png`;
+                zip.file(name, blob);
+            }
+        } catch (err) {
+            console.error('Render error:', err);
+            showStatus('❌ Render error: ' + err.message, 'error');
+            return;
+        }
+
+        let zipBlob;
+        try {
+            zipBlob = await zip.generateAsync({ type: 'blob' });
+        } catch (err) {
+            console.error('Zip error:', err);
+            showStatus('❌ Zip error: ' + err.message, 'error');
+            return;
+        }
+
+        const filename = 'pigstyle-purchase-' + purchaseId + '-labels.zip';
+        downloadBlob(zipBlob, filename);
+        showStatus('⬇️ Downloaded ' + filename + ' (' + records.length + ' label(s), newest first)', 'success');
+    };
+
     function showStatus(message, type = 'info') {
         let statusDiv = document.getElementById('purchases-status');
         if (!statusDiv) {
@@ -257,13 +498,15 @@
                 ? `<span style="background:#ffe8cc;color:#b35c00;padding:2px 6px;border-radius:4px;font-size:11px;">💸 ${escapeHtml(p.expense_account_name || 'Expense')}</span>`
                 : `<span style="background:#e3f2fd;color:#0b5ed7;padding:2px 6px;border-radius:4px;font-size:11px;">📦 Inventory</span>`;
 
-            // Type-specific action items
             const inventoryActions = !isExpense ? `
                 <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'view')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
                     <i class="fas fa-eye" style="width: 20px; color: #007bff;"></i> View Records
                 </div>
                 <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'print')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
                     <i class="fas fa-print" style="width: 20px; color: #17a2b8;"></i> Print Labels
+                </div>
+                <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'print-ql800')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
+                    <i class="fas fa-print" style="width: 20px; color: #e83e8c;"></i> Print Labels (QL-800)
                 </div>
                 <div class="pa-item" onclick="purchasesRowAction(${p.id}, 'set-format')" style="padding: 10px 16px; cursor: pointer; font-size: 13px; color: #333;">
                     <i class="fas fa-compact-disc" style="width: 20px; color: #e83e8c;"></i> Set Format…
@@ -558,7 +801,6 @@
         row.insertAdjacentHTML('afterend', html);
     }
 
-    // Creates a blank EXPENSE row with a sensible default expense account
     window.purchasesCreate = async function() {
         const accounts = await fetchExpenseAccounts();
         const preferred = accounts.find(a => a.code === '6090')
@@ -636,6 +878,7 @@
         if (action === 'view') await loadPurchaseRecords(purchaseId);
         else if (action === 'upload-bill') uploadPurchaseBill(purchaseId);
         else if (action === 'print') printPurchaseLabels(purchaseId);
+        else if (action === 'print-ql800') printQL800Labels(purchaseId);
         else if (action === 'toggle-payment') {
             const p = purchases.find(x => x.id === purchaseId);
             const cur = p && p.payment_method ? p.payment_method : 'cash';

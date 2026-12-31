@@ -60,6 +60,11 @@ from ftplib import FTP, error_perm
 import socket as _socket
 import zipfile
 
+import os
+import subprocess
+import tempfile
+import uuid
+from flask import request, jsonify
 
 FTP_HOST = os.environ.get('FTP_HOST', 'ftp.aent.com')
 FTP_USER = os.environ.get('FTP_USER', 'ajrsha')
@@ -2259,6 +2264,175 @@ def api_get_checkout_status(checkout_id):
         app.logger.error(f"Error in api_get_checkout_status: {e}")
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
+@app.route('/api/aent/price', methods=['GET'])
+def aent_price():
+    """Look up AENT retail and wholesale prices.
+
+    Accepted query parameters (checked in this order):
+      upc     - barcode digits only
+      catno   - catalog number, case-insensitive, trimmed
+      artist  - artist name  (requires title)
+      title   - title        (requires artist)
+
+    Returns the raw rows. The frontend decides match order.
+    """
+
+    upc = ''.join(
+        ch for ch in request.args.get('upc', '') if ch.isdigit()
+    )
+    catno = request.args.get('catno', '').strip()
+    artist = request.args.get('artist', '').strip()
+    title = request.args.get('title', '').strip()
+
+    if not upc and not catno and not (artist and title):
+        return jsonify({
+            'status': 'error',
+            'error': 'Provide a UPC, catalog number, or artist + title'
+        }), 400
+
+    if not os.path.exists(AENT_INDEX_FILE):
+        return jsonify({
+            'status': 'error',
+            'error': 'AENT catalog index is not available'
+        }), 409
+
+    conn = None
+    try:
+        conn = sqlite3.connect(
+            f'file:{AENT_INDEX_FILE}?mode=ro',
+            uri=True,
+            timeout=10
+        )
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+
+        if upc:
+            app.logger.info(f"AENT price lookup: upc={upc!r}")
+            cur.execute("""
+                SELECT catno, artist, title, upc, wholesale, retail
+                FROM aent
+                WHERE upc = ?
+                LIMIT 10
+            """, (upc,))
+
+        elif catno:
+            app.logger.info(f"AENT price lookup: catno={catno!r}")
+            cur.execute("""
+                SELECT catno, artist, title, upc, wholesale, retail
+                FROM aent
+                WHERE LOWER(TRIM(catno)) = LOWER(TRIM(?))
+                LIMIT 10
+            """, (catno,))
+
+        else:
+            # Extract the first token of the artist name for loose comparison.
+            # "Neil Young"     -> "Neil"
+            # "Waylon*"        -> "Waylon"
+            # "Elvis*"         -> "Elvis"
+            # "John Lennon & Yoko Ono" -> "John"
+            # Used in the LIKE check because AENT stores artists as
+            # "LAST,FIRST" while Discogs gives "First Last".
+            first_token = ''
+            for tok in artist.replace('*', ' ').replace(',', ' ').split():
+                first_token = tok
+                break
+
+            app.logger.info(
+                f"AENT price lookup: artist={artist!r} title={title!r} "
+                f"first_token={first_token!r}"
+            )
+
+            cur.execute("""
+                SELECT catno, artist, title, upc, wholesale, retail
+                FROM aent
+                WHERE LOWER(TRIM(title)) = LOWER(TRIM(?))
+                  AND (
+                    LOWER(TRIM(artist)) = LOWER(TRIM(?))
+                    OR LOWER(artist) LIKE '%' || LOWER(?) || '%'
+                  )
+                LIMIT 10
+            """, (title, artist, first_token))
+
+        results = [dict(row) for row in cur.fetchall()]
+
+        if results:
+            app.logger.info(
+                f"AENT price lookup: {len(results)} match(es) "
+                f"for upc={upc!r} catno={catno!r} "
+                f"artist={artist!r} title={title!r}"
+            )
+        else:
+            app.logger.warning(
+                f"AENT price lookup: NO MATCH for upc={upc!r} catno={catno!r} "
+                f"artist={artist!r} title={title!r}"
+            )
+
+        return jsonify({
+            'status': 'success',
+            'results': results
+        })
+
+    except Exception as e:
+        app.logger.error(f'AENT price lookup error: {e}')
+        app.logger.error(traceback.format_exc())
+        return jsonify({
+            'status': 'error',
+            'error': str(e)
+        }), 500
+
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+
+@app.route('/api/print/ql800', methods=['POST'])
+def print_ql800():
+    # Expect multipart/form-data with a 'label' file (PNG)
+    if 'label' not in request.files:
+        return jsonify({'status': 'error', 'error': 'No label file provided'}), 400
+
+    file = request.files['label']
+    if not file:
+        return jsonify({'status': 'error', 'error': 'Empty file'}), 400
+
+    # Optional: copies, page size override
+    copies = request.form.get('copies', '1')
+    page_size = request.form.get('page_size', '38X1')
+
+    # Save to a temp file
+    tmp_dir = tempfile.gettempdir()
+    tmp_path = os.path.join(tmp_dir, f'ql800_{uuid.uuid4().hex}.png')
+    file.save(tmp_path)
+
+    try:
+        cmd = [
+            'lp', '-d', 'QL800',
+            '-o', f'PageSize={page_size}',
+            '-n', str(copies),
+            tmp_path
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if result.returncode != 0:
+            return jsonify({
+                'status': 'error',
+                'error': result.stderr.strip() or 'lp failed',
+                'stdout': result.stdout.strip()
+            }), 500
+
+        return jsonify({
+            'status': 'success',
+            'job': result.stdout.strip()
+        })
+    except subprocess.TimeoutExpired:
+        return jsonify({'status': 'error', 'error': 'lp timed out'}), 504
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 @app.route('/api/square/terminal/checkout/<checkout_id>/cancel', methods=['POST'])
 @login_required
