@@ -680,8 +680,14 @@
                     statusDiv.className = 'status-message status-success';
                 }
 
-                // Speak artist and album title after successful scan.
-                speakRecord(data.record.artist, data.record.title);
+                // Speak: artist only, with "sold" appended when the record
+                // was reactivated from a sold status. Display above is
+                // unchanged; only the spoken text is trimmed.
+                const spokenText = wasReactivated
+                    ? `${data.record.artist || 'Unknown artist'} sold`
+                    : `${data.record.artist || 'Unknown artist'}`;
+
+                speak(spokenText);
 
                 playSound('success');
 
@@ -730,22 +736,21 @@
         }, 5000);
     }
 
-    // ===== SPEAK SCANNED RECORD =====
+    // ===== SPEAK =====
     // Browser built-in speech synthesis. No external service required.
-    function speakRecord(artist, title) {
+    function speak(text) {
         if (!('speechSynthesis' in window) ||
             !('SpeechSynthesisUtterance' in window)) {
             return;
         }
 
-        const spokenText =
-            `${artist || 'Unknown artist'}. ${title || 'Unknown title'}.`;
+        if (!text) return;
 
         try {
             // Cancel previous queued announcements.
             window.speechSynthesis.cancel();
 
-            const utterance = new SpeechSynthesisUtterance(spokenText);
+            const utterance = new SpeechSynthesisUtterance(text);
 
             utterance.lang = 'en-US';
             utterance.rate = 1;
