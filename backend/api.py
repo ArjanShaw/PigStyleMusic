@@ -3185,6 +3185,7 @@ def create_record():
         conn.close()
         return jsonify({'status': 'error', 'error': f"Database error: {str(e)}"}), 500
 
+
 @app.route('/records', methods=['GET'])
 def get_records():
     """Get records with filtering, pagination, and a generic search.
@@ -3193,10 +3194,18 @@ def get_records():
       - Pure-digit query (e.g. "696") -> exact match on id OR barcode.
       - Non-numeric query -> LIKE across barcode/artist/title/catalog_number.
 
-    Performance:
-      - The recursive genre CTE is only built when genre_ids is supplied.
+    Visibility:
       - visible_only uses a correlated subquery that benefits from
         idx_records_location_status_seen.
+      - A record is considered visible if its last_seen date is within
+        `visible_within_days` (default 2) of the latest last_seen date
+        for status-2 records in the same location. This tolerates
+        timezone-induced off-by-one-day differences.
+      - An exact numeric ID search bypasses visible_only so stale records
+        can still be located by ID.
+
+    Performance:
+      - The recursive genre CTE is only built when genre_ids is supplied.
     """
     try:
         conn = get_db()
@@ -3300,9 +3309,10 @@ def get_records():
 
         # --- Search: numeric = exact id/barcode; otherwise LIKE ---
         search = request.args.get('search')
+        search_stripped = search.strip() if search else ''
+        search_is_id = bool(search_stripped and search_stripped.isdigit())
         if search:
-            search_stripped = search.strip()
-            if search_stripped.isdigit():
+            if search_is_id:
                 where_clauses.append("(r.id = ? OR r.barcode = ?)")
                 params.extend([int(search_stripped), search_stripped])
             else:
@@ -3400,13 +3410,22 @@ def get_records():
                 pass
 
         # --- Per-bin visibility rule ---
+        # A record is visible if its last_seen date is within
+        # `visible_within_days` (default 2) of the latest last_seen date
+        # among status-2 records in the same location.
+        # Exact numeric ID searches bypass this so stale records can still
+        # be located by ID.
         visible_only = request.args.get('visible_only', 'false').lower() == 'true'
-        if visible_only:
-            where_clauses.append("""
+        if visible_only and not search_is_id:
+            try:
+                stale_days = int(request.args.get('visible_within_days', 2))
+            except ValueError:
+                stale_days = 2
+            where_clauses.append(f"""
                 r.location_id IS NOT NULL
                 AND r.last_seen IS NOT NULL
-                AND date(r.last_seen) = (
-                    SELECT MAX(date(y.last_seen))
+                AND julianday(date(r.last_seen)) >= (
+                    SELECT julianday(MAX(date(y.last_seen))) - {stale_days}
                     FROM records y
                     WHERE y.location_id = r.location_id
                       AND y.status_id = 2
@@ -3486,7 +3505,6 @@ def get_records():
         app.logger.error(f"Error in get_records: {e}")
         app.logger.error(traceback.format_exc())
         return jsonify({'status': 'error', 'error': str(e)}), 500
-   
 
 @app.route('/api/returns/process', methods=['POST'])
 @login_required
